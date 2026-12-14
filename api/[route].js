@@ -13,7 +13,9 @@ let storePromise;
 
 function storeForDeployment() {
   if (!pool) {
-    if (!process.env.DATABASE_URL) throw new Error('Set DATABASE_URL before deploying SFL-portal.');
+    if (!process.env.DATABASE_URL) {
+      throw Object.assign(new Error('Set DATABASE_URL before deploying SFL-portal.'), { code: 'DATABASE_URL_MISSING' });
+    }
     const databaseUrl = new URL(process.env.DATABASE_URL);
     const ca = process.env.DATABASE_CA_CERT;
     if (ca) {
@@ -33,7 +35,9 @@ function storeForDeployment() {
   storePromise ??= openPostgresStore(pool, () => {
     const password = process.env.MANAGER_PASSWORD;
     if (!password || password.length < 12) {
-      throw new Error('Set MANAGER_PASSWORD to at least 12 characters for the first deployment.');
+      throw Object.assign(new Error('Set MANAGER_PASSWORD to at least 12 characters for the first deployment.'), {
+        code: 'MANAGER_PASSWORD_MISSING_OR_SHORT'
+      });
     }
     return [{ id: 'manager', name: 'Roopesh', role: 'manager', city: '', ...credentials(password) }];
   }).catch(error => {
