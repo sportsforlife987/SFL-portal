@@ -14,8 +14,19 @@ let storePromise;
 function storeForDeployment() {
   if (!pool) {
     if (!process.env.DATABASE_URL) throw new Error('Set DATABASE_URL before deploying SFL-portal.');
+    const databaseUrl = new URL(process.env.DATABASE_URL);
+    const ca = process.env.DATABASE_CA_CERT;
+    if (ca) {
+      // pg derives TLS options from these URL parameters in preference to the ssl object.
+      for (const key of ['ssl', 'sslmode', 'sslcert', 'sslkey', 'sslrootcert']) {
+        databaseUrl.searchParams.delete(key);
+      }
+    }
     pool = new pg.Pool({
-      connectionString: process.env.DATABASE_URL, max: 4, connectionTimeoutMillis: 5_000
+      connectionString: databaseUrl.toString(),
+      ...(ca && { ssl: { ca, rejectUnauthorized: true } }),
+      max: 4,
+      connectionTimeoutMillis: 5_000
     });
     attachDatabasePool(pool);
   }

@@ -584,6 +584,7 @@ async function load() {
     }
   } catch (error) {
     if (error.status === 401) signIn();
+    else if (!view) signIn('', 'Attendance is temporarily unavailable. You can retry signing in when the service is back.');
     else { app.innerHTML = '<p>Attendance could not be loaded. Reload the page to retry.</p>'; message(error.message); }
   } finally { app.setAttribute('aria-busy', 'false'); }
 }
