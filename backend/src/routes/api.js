@@ -1,0 +1,403 @@
+import { randomBytes } from 'node:crypto';
+import { credentials, matches } from '../models/store.js';
+import { at, dayOf, validDay } from '../utils/time.js';
+import { breakTypes, changeStatus, recordScreenTracking, summarize } from '../services/attendance.js';
+import { enqueueAgentNotification, enqueueBreakLimitAlert, enqueueEmergencyLogout, enqueueShiftLogin, enqueueShiftLogout } from '../services/admin-mail.js';
+import { labelLocation, officeSite } from '../services/location-labels.js';
+
+const hour = 3_600_000;
+const findings = ['Missed break update', 'Idle time while logged in', 'False or proxy entries'];
+const exceptions = ['Late login', 'Early logout', 'Missed logout', 'Productive hours below 8',
+  'Excess break time', 'Restricted break window', 'Worked on rostered day off', 'Missed attendance'];
+const safeUser = ({ id, name, role, city, acknowledgedAt, registeredAt }) =>
+  ({ id, name, role, city, acknowledgedAt, registeredAt });
+const pendingApproval = account => account.registeredAt != null && account.approvedAt == null;
+const newRecord = (id, day) => ({ id, day, breaks: [] });
+const key = (id, day) => id + '/' + day;
+const attendanceVersion = record => JSON.stringify([record.start, record.end, record.breaks, record.correctedAt]);
+function shiftLocation(value) {
+  const { latitude, longitude, accuracy } = value ?? {};
+  requireInput(Number.isFinite(latitude) && Math.abs(latitude) <= 90 &&
+    Number.isFinite(longitude) && Math.abs(longitude) <= 180 &&
+    Number.isFinite(accuracy) && accuracy >= 0, 'Allow location access to record this shift action.');
+  return { latitude, longitude, accuracy };
+}
+function requireInput(condition, message, status = 400) {
+  if (!condition) throw Object.assign(new Error(message), { status });
+}
+async function body(req) {
+  let data = '';
+  for await (const chunk of req) {
+    data += chunk;
+    requireInput(data.length < 32_768, 'The request is too large.', 413);
+  }
+  let result;
+  try { result = JSON.parse(data); } catch { requireInput(false, 'Invalid request body.'); }
+  requireInput(result && typeof result === 'object' && !Array.isArray(result), 'Invalid request body.');
+  return result;
+}
+function json(res, value) {
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(value));
+}
+
+function normalizeUsername(value) {
+  return typeof value === 'string' ? value.normalize('NFC').trim().replace(/ +/g, ' ').toLowerCase() : '';
+}
+
+function createAccount(store, { id: username, name, city, password }, role, registeredAt) {
+  const id = normalizeUsername(username);
+  if (role === 'agent') {
+    requireInput(id.split('@')[0].length <= 64 && /^[a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*@sportsforlife\.in$/u.test(id),
+      'Enter your Sports For Life work email ending in @sportsforlife.in.');
+  } else {
+    requireInput(id.length >= 2 && id.length <= 32 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(id),
+      'Enter a username of 2 to 32 characters. Spaces and capital letters are allowed.');
+  }
+  requireInput(
+    typeof name === 'string' && name.trim().length > 0 && name.length <= 100 &&
+    ['agent', 'management'].includes(role) && ['Mumbai', 'Pune'].includes(city) &&
+    typeof password === 'string' && password.length >= 8 && password.length <= 256,
+    'Enter a name, city, and password of at least 8 characters.');
+  return store.update(data => {
+    requireInput(!data.users.some(item => item.id === id),
+      role === 'agent' ? 'That work email is already registered.' : 'That username is already registered.', 409);
+    const account = { id, name: name.trim(), city, role, registeredAt, ...credentials(password) };
+    data.users.push(account);
+    return safeUser(account);
+  });
+}
+
+function correct(record, input, now) {
+  requireInput(!record.correctedAt, 'This entry already has a correction.');
+  const reportTime = Date.parse(input.reportedAt);
+  requireInput(Number.isFinite(reportTime) && dayOf(reportTime) === record.day &&
+    reportTime <= now, 'Enter the same-day report time.');
+  const parse = time => {
+    requireInput(typeof time === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time), 'Enter a valid time.');
+    const timestamp = at(record.day, time);
+    requireInput(timestamp <= now, 'Attendance cannot be entered in advance.');
+    return timestamp;
+  };
+  const start = parse(input.start);
+  const end = input.end ? parse(input.end) : null;
+  requireInput(end == null || end >= start, 'Logout must follow login.');
+  requireInput(Array.isArray(input.breaks) && input.breaks.length <= 3, 'Provide up to three breaks.');
+  let previous = start;
+  const types = new Set();
+  const breaks = input.breaks.map(item => {
+    requireInput(item && Object.hasOwn(breakTypes, item.type) && !types.has(item.type), 'Use each break type once.');
+    const begin = parse(item.start);
+    const finish = parse(item.end);
+    requireInput(begin >= previous && finish >= begin && finish <= (end ?? now), 'Break times must be in order and within the shift.');
+    previous = finish;
+    types.add(item.type);
+    return { type: item.type, start: begin, end: finish };
+  });
+  const requestAnchor = record.start ?? start;
+  requireInput(reportTime >= requestAnchor && reportTime - requestAnchor <= 24 * hour,
+    'The correction must have been reported during the attendance day.');
+  const original = { start: record.start, end: record.end, breaks: record.breaks,
+    loginLocation: record.loginLocation, logoutLocation: record.logoutLocation };
+  if (Math.floor(record.start / 60_000) !== start / 60_000) delete record.loginLocation;
+  if (end == null || Math.floor(record.end / 60_000) !== end / 60_000) delete record.logoutLocation;
+  Object.assign(record, { start, end, breaks, correctedAt: now, reportedAt: reportTime, original });
+}
+
+export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
+  const now = Date.now();
+  const today = dayOf(now);
+  const route = url.pathname;
+  const post = req.method === 'POST';
+  const token = /(?:^|;\s*)system1=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1];
+  const state = store.read();
+  const session = token && state.sessions[token];
+  const user = session?.expires > now && state.users.find(item => item.id === session.id && !pendingApproval(item));
+  if (post) requireInput(!req.headers.origin || new URL(req.headers.origin).host === req.headers.host,
+    'Request origin is not permitted.', 403);
+
+  if (post && route === '/api/register') {
+    const input = await body(req);
+    return json(res, createAccount(store, input, 'agent', now));
+  }
+  if (post && route === '/api/sign-in') {
+    const input = await body(req);
+    const id = normalizeUsername(input.id);
+    const account = state.users.find(item => item.id === id);
+    requireInput(account && typeof input.password === 'string' && input.password.length <= 256 &&
+      matches(input.password, account), 'Check your work email or username and password.', 401);
+    requireInput(!pendingApproval(account), 'Your account is awaiting admin approval.', 403);
+    const next = randomBytes(32).toString('hex');
+    store.update(data => {
+      for (const [id, entry] of Object.entries(data.sessions)) {
+        if (entry.expires <= now || id === token) delete data.sessions[id];
+      }
+      data.sessions[next] = { id: account.id, expires: now + 24 * hour };
+    });
+    res.setHeader('Set-Cookie', 'system1=' + next + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400' +
+      (process.env.SECURE_COOKIES === '1' ? '; Secure' : ''));
+    return json(res, safeUser(account));
+  }
+  requireInput(user, 'Sign in to continue.', 401);
+  if (post && route === '/api/sign-out') {
+    store.update(data => { delete data.sessions[token]; });
+    res.setHeader('Set-Cookie', 'system1=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
+    return json(res, {});
+  }
+  if (req.method === 'GET' && route === '/api/dashboard') {
+    const teamAccess = user.role === 'manager' || user.role === 'management';
+    const from = url.searchParams.get('from') || today.slice(0, 7) + '-01';
+    const to = url.searchParams.get('to') || today;
+    requireInput(validDay(from) && validDay(to) && from <= to, 'Choose a valid report date range.');
+    const inTrial = day => !state.trial.live || day < state.trial.live;
+    const totals = new Map();
+    const rows = Object.values(state.records)
+      .filter(row => teamAccess || row.id === user.id)
+      .sort((a, b) => a.day.localeCompare(b.day) || a.id.localeCompare(b.id))
+      .map(row => {
+        const { emergencyLogout, correctionRequest, officeNetwork, ...summary } = summarize(row, now);
+        const trial = Boolean(inTrial(row.day));
+        const month = row.id + '/' + row.day.slice(0, 7);
+        const incidents = summary.flags.filter(flag => flag !== 'Productive hours below 8' ||
+          !summary.flags.includes('Early logout'));
+        const count = trial ? 0 : incidents.length;
+        const total = (totals.get(month) ?? 0) + count;
+        totals.set(month, total);
+        return { ...summary, ...(user.role === 'manager' && officeNetwork ? { officeNetwork } : {}),
+          emergencyLogoutStatus: emergencyLogout?.status, trial, step: count ?
+          Math.max(total, summary.flags.includes(findings[2]) ? 3 : 0) : 0 };
+      })
+      .filter(row => row.day >= from && row.day <= to)
+      .reverse();
+    const current = state.records[key(user.id, today)] ?? newRecord(user.id, today);
+    const { officeNetwork: _officeNetwork, ...currentSummary } = summarize(current, now);
+    const agents = teamAccess ? state.users.filter(item => item.role === 'agent' && !pendingApproval(item)) : [];
+    return json(res, {
+      user: safeUser(user), today, trial: state.trial, current: currentSummary, rows, officeSite,
+      agents: agents.map(safeUser),
+      liveAgents: user.role === 'manager' ? agents.map(({ id, name, city }) => {
+        const record = state.records[key(id, today)] ?? newRecord(id, today);
+        const { status, workMode, inactivityActive } = summarize(record, now);
+        return { id, name, city, status: inactivityActive ? 'Screen inactivity' : status, workMode,
+          officeNetwork: record.officeNetwork };
+      }) : [],
+      pendingAgents: user.role === 'manager' ? state.users.filter(pendingApproval).map(safeUser) : [],
+      emergencyLogoutRequests: user.role === 'manager' ? Object.values(state.records)
+        .filter(row => row.emergencyLogout?.status === 'pending')
+        .map(row => ({ id: row.id, day: row.day, reason: row.emergencyLogout.reason,
+          requestedAt: row.emergencyLogout.requestedAt })) : [],
+      correctionRequests: Object.values(state.records)
+        .filter(row => row.correctionRequest && (row.id === user.id ||
+          (user.role === 'manager' && row.correctionRequest.status === 'pending')))
+        .map(({ id, day, correctionRequest: { status, reason, proposal } }) => ({ id, day, status, reason, proposal }))
+        .reverse()
+    });
+  }
+  requireInput(post, 'Endpoint unavailable.', 404);
+  const input = await body(req);
+  if (route === '/api/acknowledge' && user.role === 'agent') {
+    store.update(data => {
+      const account = data.users.find(item => item.id === user.id);
+      account.acknowledgedAt ??= now;
+    });
+    return json(res, {});
+  }
+  if (route === '/api/work-mode' && user.role === 'agent') {
+    requireInput(['office', 'home'].includes(input.mode), 'Choose Office or Work from home.');
+    requireInput(input.day === today, 'The date changed. Reload the page and choose today’s work location.', 409);
+    store.update(data => {
+      const id = key(user.id, today);
+      const record = data.records[id] ??= newRecord(user.id, today);
+      requireInput(record.disposition !== 'leave', 'Your attendance is marked as approved leave today.', 409);
+      requireInput(!record.workMode || record.workMode === input.mode,
+        'Your work location has already been selected for today.', 409);
+      record.workMode = input.mode;
+    });
+    return json(res, {});
+  }
+  if (route === '/api/screen-inactivity' && user.role === 'agent') {
+    requireInput(input.day === today && ['active', 'idle', 'locked', 'closed'].includes(input.state) &&
+      typeof input.tabId === 'string' && /^[a-f0-9-]{36}$/u.test(input.tabId), 'Invalid screen inactivity update.');
+    return json(res, store.update(data => {
+      const record = data.records[key(user.id, today)];
+      requireInput(record?.start != null && record.end == null, 'An active shift is required.', 409);
+      recordScreenTracking(record, input.state, now, input.tabId);
+      const { inactivityActive, inactivitySeconds, productiveMinutes, breakMinutes, breakTimeCritical,
+        trackingGaps, untrackedSeconds } = summarize(record, now);
+      return { inactivityActive, inactivitySeconds, productiveMinutes, breakMinutes, breakTimeCritical,
+        trackingGaps, untrackedSeconds };
+    }));
+  }
+  if (route === '/api/attendance' && user.role === 'agent') {
+    const locationField = input.action === 'login' ? 'loginLocation' :
+      input.action === 'logout' ? 'logoutLocation' : null;
+    const location = locationField && shiftLocation(input.location);
+    store.update(data => {
+      const id = key(user.id, today);
+      const record = data.records[id] ??= newRecord(user.id, today);
+      requireInput(input.action !== 'login' || record.workMode, 'Choose where you’re working today before logging in for your shift.', 409);
+      if (input.action === 'login' && record.workMode === 'office') {
+        requireInput(officeSite, 'The office location is unavailable. Contact your admin.', 503);
+        requireInput(labelLocation(location, 'office').withinOfficeRadius,
+          'You’re outside the ' + officeSite.radiusMetres + ' m radius of ' + officeSite.name +
+          '. Move closer to the office and try logging in again.', 403);
+      }
+      try { changeStatus(record, input.action, input.type, now); }
+      catch (error) { requireInput(false, error.message, 409); }
+      if (locationField) record[locationField] = location;
+      if (input.action === 'login' && record.workMode === 'office' && checkOfficeNetwork) {
+        record.officeNetwork = checkOfficeNetwork(req);
+      }
+      if (input.action === 'login' && adminMail) enqueueShiftLogin(data, adminMail, user, record);
+      if (input.action === 'logout' && adminMail) enqueueShiftLogout(data, adminMail, user, record);
+      if (input.action === 'break-end' && adminMail) enqueueBreakLimitAlert(data, adminMail, user, record, now);
+    });
+    return json(res, {});
+  }
+  if (route === '/api/emergency-logout' && user.role === 'agent') {
+    const reason = typeof input.reason === 'string' && input.reason.trim();
+    requireInput(input.day === today, 'The date changed. Reload the page and try again.', 409);
+    requireInput(reason && reason.length <= 300, 'Enter a brief reason of up to 300 characters.');
+    store.update(data => {
+      const record = data.records[key(user.id, today)];
+      requireInput(record?.start != null && record.end == null, 'An active shift is required.', 409);
+      requireInput(!record.emergencyLogout, 'An emergency logout request already exists for this shift.', 409);
+      const { productiveMinutes } = summarize(record, now);
+      requireInput(now < at(today, '19:00') || productiveMinutes < 480,
+        'You already meet the normal logout requirements.', 409);
+      record.emergencyLogout = { status: 'pending', reason, requestedAt: now };
+      if (adminMail) enqueueEmergencyLogout(data, adminMail, user, record, now);
+    });
+    return json(res, {});
+  }
+  if (route === '/api/request-correction' && user.role === 'agent') {
+    const reason = typeof input.reason === 'string' && input.reason.trim();
+    requireInput(input.day === today && reason && reason.length <= 300,
+      'Choose today and enter a brief reason of up to 300 characters.');
+    const proposal = { start: input.start, end: input.end, breaks: input.breaks, reportedAt: new Date(now).toISOString() };
+    store.update(data => {
+      const record = data.records[key(user.id, today)] ??= newRecord(user.id, today);
+      requireInput(record.disposition !== 'leave', 'This date is marked as approved leave.', 409);
+      requireInput(!record.correctionRequest || record.correctionRequest.status === 'declined',
+        'A correction request already exists for this shift.', 409);
+      correct({ ...record }, proposal, now);
+      record.correctionRequest = { status: 'pending', reason, proposal, version: attendanceVersion(record) };
+    });
+    return json(res, {});
+  }
+  requireInput(user.role === 'manager', 'Manager access required.', 403);
+  if (route === '/api/decide-correction') {
+    requireInput(validDay(input.day) && typeof input.id === 'string' && ['approved', 'declined'].includes(input.decision),
+      'Choose Approve or Decline for a valid request.');
+    store.update(data => {
+      const record = data.records[key(input.id, input.day)];
+      const request = record?.correctionRequest;
+      requireInput(request?.status === 'pending', 'This request is no longer pending.', 409);
+      if (input.decision === 'approved') {
+        requireInput(record.disposition !== 'leave' && attendanceVersion(record) === request.version,
+          'Attendance changed since the request. Decline it and review the updated record.', 409);
+        correct(record, request.proposal, now);
+      }
+      Object.assign(request, { status: input.decision, decidedAt: now, decidedBy: user.id });
+      (record.reviews ??= []).push({ action: 'correction-request', by: user.id, at: now,
+        note: 'Attendance correction request ' + input.decision + '.' });
+      enqueueAgentNotification(data, adminMail, record.id, now, 'Attendance correction decision', [
+        'Your attendance correction for ' + record.day + ' was ' + input.decision + '.',
+        'Open SFL-portal to view your attendance record.'
+      ]);
+    });
+    return json(res, {});
+  }
+  if (route === '/api/decide-emergency-logout') {
+    requireInput(validDay(input.day) && typeof input.id === 'string' && ['approved', 'declined'].includes(input.decision),
+      'Choose Approve or Decline for a valid request.');
+    store.update(data => {
+      const request = data.records[key(input.id, input.day)]?.emergencyLogout;
+      requireInput(request?.status === 'pending', 'This request is no longer pending.', 409);
+      Object.assign(request, { status: input.decision, decidedAt: now, decidedBy: user.id });
+      enqueueAgentNotification(data, adminMail, input.id, now, 'Emergency logout decision', [
+        'Your emergency logout request for ' + input.day + ' was ' + input.decision + '.',
+        'Open SFL-portal to view your shift status.'
+      ]);
+    });
+    return json(res, {});
+  }
+  if (route === '/api/agents') {
+    return json(res, createAccount(store, input, input.role ?? 'agent'));
+  }
+  if (route === '/api/approve-agent') {
+    store.update(data => {
+      const account = data.users.find(item => item.id === input.id && item.role === 'agent');
+      requireInput(account && account.registeredAt != null, 'Registration request was not found.', 404);
+      if (pendingApproval(account)) {
+        account.approvedAt = now;
+        account.approvedBy = user.id;
+        enqueueAgentNotification(data, adminMail, account.id, now, 'Registration approved', [
+          'Your Sports For Life attendance account is ready.',
+          'Sign in to SFL-portal with your work email and the portal password you chose.'
+        ]);
+      }
+    });
+    return json(res, {});
+  }
+  if (route === '/api/trial') {
+    requireInput(validDay(input.start) && validDay(input.live) &&
+      at(input.live, '00:00') - at(input.start, '00:00') === 7 * 24 * hour,
+      'The go-live date must be seven days after the trial starts.');
+    store.update(data => { data.trial = { start: input.start, live: input.live }; });
+    return json(res, {});
+  }
+  requireInput(route === '/api/review', 'Endpoint unavailable.', 404);
+  requireInput(validDay(input.day) && state.users.some(item =>
+    item.role === 'agent' && item.id === input.id && !pendingApproval(item)),
+    'Choose an agent and a valid date.');
+  const note = typeof input.note === 'string' && input.note.trim();
+  requireInput(note && note.length <= 1000, 'Enter a review note of up to 1,000 characters.');
+  store.update(data => {
+    const review = { action: input.action, value: input.value, note, at: now, by: user.id };
+    if (input.action === 'roster-week') {
+      const off = at(input.day, '00:00');
+      const dayMs = 24 * hour;
+      const sunday = off - new Date(input.day + 'T00:00:00Z').getUTCDay() * dayMs;
+      requireInput(dayOf(sunday) >= dayOf(at(today, '00:00') -
+        new Date(today + 'T00:00:00Z').getUTCDay() * dayMs), 'Choose this week or a later week.');
+      const roster = Array.from({ length: 7 }, (_, index) => {
+        const day = dayOf(sunday + index * dayMs);
+        return data.records[key(input.id, day)] ?? newRecord(input.id, day);
+      });
+      requireInput(roster.find(record => record.day === input.day).disposition !== 'leave',
+        'Choose a weekly off date that is not approved leave.');
+      for (const record of roster) {
+        if (record.disposition === 'leave') continue;
+        const disposition = record.day === input.day ? 'off' : 'working';
+        requireInput(record.day >= today || record.disposition === disposition ||
+          (record.disposition == null && disposition === 'working' && record.start != null),
+          'Use individual roster actions to review past dates before publishing this week.');
+        if (record.disposition === disposition) continue;
+        record.disposition = disposition;
+        (record.reviews ??= []).push(review);
+        data.records[key(input.id, record.day)] = record;
+      }
+      return;
+    }
+    const id = key(input.id, input.day);
+    const record = data.records[id] ??= newRecord(input.id, input.day);
+    if (input.action === 'working' || input.action === 'leave' || input.action === 'off') {
+      requireInput(input.action !== 'leave' || record.start == null, 'A shift is already recorded for this day.');
+      record.disposition = input.action;
+    } else if (input.action === 'lunch-slot') {
+      requireInput(/^(?:1[0-9]|2[0-3]):[0-5]\d$/.test(input.value) && input.value >= '13:00' &&
+        input.value <= '15:00', 'Enter a lunch slot from 13:00 through 15:00.');
+      record.lunchSlot = input.value;
+    } else {
+      requireInput(input.day <= today || input.action === 'approve', 'Choose today or an earlier date.');
+      if (input.action === 'correct') correct(record, input, now);
+      else if (input.action === 'approve' && exceptions.includes(input.value)) {
+        record.approvals = [...new Set([...(record.approvals ?? []), input.value])];
+      } else if (input.action === 'finding' && findings.includes(input.value)) {
+        record.findings = [...new Set([...(record.findings ?? []), input.value])];
+      } else requireInput(input.action === 'note', 'Choose a valid review action.');
+    }
+    (record.reviews ??= []).push(review);
+  });
+  return json(res, {});
+}

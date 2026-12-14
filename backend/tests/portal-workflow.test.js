@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { api } from '../src/routes/api.js';
+import { credentials, openStore } from '../src/models/store.js';
+import { at } from '../src/utils/time.js';
+
+test('portal workflow from registration through shift, tracking, approval, correction, and reports', async t => {
+  const day = '2026-12-14';
+  const password = 'fixture-password-only';
+  const agent = 'workflow.agent@sportsforlife.in';
+  const agentLocation = { latitude: 19, longitude: 72, accuracy: 30 };
+  const store = openStore(':memory:');
+  let now = at(day, '10:00');
+  t.mock.method(Date, 'now', () => now);
+  store.update(data => data.users.push(
+    { id: 'manager', name: 'Fixture manager', role: 'manager', ...credentials(password) },
+    { id: 'management', name: 'Fixture reporting user', role: 'management', ...credentials(password) }
+  ));
+  const server = createServer(async (req, res) => {
+    try {
+      await api(req, res, new URL(req.url, 'http://localhost'), store);
+    } catch (error) {
+      res.writeHead(error.status ?? 500).end(error.message);
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = 'http://127.0.0.1:' + server.address().port + '/api/';
+  async function call(path, body, cookie, expected = 200) {
+    const response = await fetch(base + path, {
+      ...(body && { method: 'POST', body: JSON.stringify(body) }),
+      headers: { 'Content-Type': 'application/json', ...(cookie && { cookie }) }
+    });
+    const text = await response.text();
+    assert.equal(response.status, expected, path + ': ' + text);
+    return { data: response.ok ? JSON.parse(text) : text, cookie: response.headers.get('set-cookie')?.split(';')[0] };
+  }
+  const signIn = (id, expected) => call('sign-in', { id, password }, undefined, expected);
+
+  await call('dashboard', undefined, undefined, 401);
+  await call('register', { id: agent, name: 'Fixture agent', city: 'Mumbai', password });
+  await signIn(agent, 403);
+  const { cookie: manager } = await signIn('manager');
+  assert.equal((await call('dashboard', undefined, manager)).data.pendingAgents[0].id, agent);
+  await call('approve-agent', { id: agent }, manager);
+  const { cookie } = await signIn(agent);
+  const { cookie: management } = await signIn('management');
+  await call('approve-agent', { id: agent }, management, 403);
+  await call('acknowledge', {}, cookie);
+  await call('work-mode', { day, mode: 'home' }, cookie);
+  await call('attendance', { action: 'login', location: agentLocation }, cookie);
+  const live = (await call('dashboard?from=2026-11-01&to=2026-11-30', undefined, manager)).data;
+  assert.deepEqual(live.liveAgents, [
+    { id: agent, name: 'Fixture agent', city: 'Mumbai', status: 'Working', workMode: 'home' }
+  ]);
+  assert.deepEqual((await call('dashboard', undefined, cookie)).data.liveAgents, []);
+
+  now = at(day, '11:00');
+  await call('attendance', { action: 'break-start', type: 'beforeLunch' }, cookie);
+  assert.equal((await call('dashboard', undefined, manager)).data.liveAgents[0].status, 'On break');
+  now = at(day, '11:10');
+  await call('attendance', { action: 'break-end' }, cookie);
+  const tabId = '12345678-1234-1234-1234-123456789abc';
+  const tracking = state => call('screen-inactivity', { day, state, tabId }, cookie);
+  await tracking('active');
+  now = at(day, '11:11');
+  await tracking('idle');
+  assert.equal((await call('dashboard', undefined, manager)).data.liveAgents[0].status, 'Screen inactivity');
+  now = at(day, '11:12');
+  await tracking('active');
+  await tracking('closed');
+  now = at(day, '11:22');
+  const resumed = (await tracking('active')).data;
+  assert.equal(resumed.inactivitySeconds, 60);
+  assert.equal(resumed.untrackedSeconds, 600);
+  assert.equal(resumed.breakMinutes, 10);
+
+  now = at(day, '16:00');
+  await call('emergency-logout', { day, reason: 'Fixture emergency' }, cookie);
+  assert.equal((await call('dashboard', undefined, manager)).data.emergencyLogoutRequests.length, 1);
+  await call('decide-emergency-logout', { id: agent, day, decision: 'approved' }, manager);
+  await call('attendance', { action: 'logout', location: agentLocation }, cookie);
+  assert.equal((await call('dashboard', undefined, manager)).data.liveAgents[0].status, 'Logged out');
+  now = at(day, '16:15');
+  await call('request-correction', {
+    day, start: '10:00', end: '16:05', reason: 'Fixture correction',
+    breaks: [{ type: 'beforeLunch', start: '11:00', end: '11:10' }]
+  }, cookie);
+  await call('decide-correction', { id: agent, day, decision: 'approved' }, manager);
+  const report = (await call('dashboard?from=' + day + '&to=' + day, undefined, management)).data.rows;
+  assert.equal(report.length, 1);
+  assert.equal(report[0].end, at(day, '16:05'));
+  assert.equal(report[0].original.end, at(day, '16:00'));
+  assert.equal(report[0].emergencyLogoutStatus, 'approved');
+  assert.ok(!report[0].flags.includes('Early logout'));
+  assert.equal(report[0].emergencyLogout, undefined);
+  assert.equal(report[0].correctionRequest, undefined);
+});

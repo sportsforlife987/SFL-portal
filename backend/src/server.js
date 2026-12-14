@@ -1,0 +1,81 @@
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { openStore, credentials } from './models/store.js';
+import { api } from './routes/api.js';
+import { checkActiveBreaks, deliverAdminMail, enqueueWeeklyAttendance, mailConfig } from './services/admin-mail.js';
+import { officeNetworkCheck } from './services/office-network.js';
+
+const store = openStore(process.env.ATTENDANCE_DB || fileURLToPath(new URL('../data/system1.sqlite', import.meta.url)));
+const adminMail = mailConfig(process.env);
+let checkOfficeNetwork;
+try {
+  checkOfficeNetwork = officeNetworkCheck(process.env);
+} catch (error) {
+  console.error('Office network checks disabled. ' + error.message);
+}
+if (!store.read().users.length) {
+  const password = process.env.MANAGER_PASSWORD;
+  if (!password || password.length < 12) {
+    console.error('Set MANAGER_PASSWORD to at least 12 characters for first startup.');
+    process.exit(1);
+  }
+  store.update(state => {
+    if (!state.users.length) state.users.push({
+      id: 'manager', name: 'Roopesh', role: 'manager', city: '', ...credentials(password)
+    });
+  });
+}
+
+const assets = {
+  '/': ['index.html', 'text/html'],
+  '/src/app.js': ['src/app.js', 'text/javascript'],
+  '/src/styles.css': ['src/styles.css', 'text/css']
+};
+const server = createServer(async (req, res) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Permissions-Policy', 'geolocation=(self), idle-detection=(self)');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'");
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname.startsWith('/api/')) return await api(req, res, url, store, adminMail, checkOfficeNetwork);
+    const asset = req.method === 'GET' && Object.hasOwn(assets, url.pathname) && assets[url.pathname];
+    if (!asset) return res.writeHead(404).end();
+    const bytes = await readFile(new URL('../../frontend/' + asset[0], import.meta.url));
+    res.setHeader('X-System-1', 'ready');
+    res.writeHead(200, { 'Content-Type': asset[1] + '; charset=utf-8' }).end(bytes);
+  } catch (error) {
+    if (!error.status) console.error(error);
+    res.writeHead(error.status ?? 500, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify({ error: error.status ? error.message : 'The request could not be completed.' }));
+  }
+});
+
+server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1', () => {
+  console.log('SFL-portal is listening at http://' + server.address().address + ':' + server.address().port);
+  if (adminMail) {
+    console.log('Attendance email provider: ' + (adminMail.provider ?? 'resend'));
+    let sendingMail = false;
+    let nextWeeklyCheck = 0;
+    setInterval(async () => {
+      if (sendingMail) return;
+      sendingMail = true;
+      try {
+        const now = Date.now();
+        if (now >= nextWeeklyCheck) {
+          enqueueWeeklyAttendance(store, adminMail, now);
+          nextWeeklyCheck = now + 60_000;
+        }
+        checkActiveBreaks(store, adminMail);
+        await deliverAdminMail(store, adminMail);
+      } catch (error) {
+        console.error(error);
+      } finally {
+        sendingMail = false;
+      }
+    }, 5_000).unref();
+  } else {
+    console.log('Attendance email is off. Configure a Gmail or Resend sender in .env.local.');
+  }
+});

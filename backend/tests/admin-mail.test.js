@@ -1,0 +1,246 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { api } from '../src/routes/api.js';
+import { credentials, openStore } from '../src/models/store.js';
+import { checkActiveBreaks, deliverAdminMail, enqueueAgentNotification, enqueueBreakLimitAlert, enqueueShiftLogin, enqueueWeeklyAttendance, mailConfig } from '../src/services/admin-mail.js';
+import { summarize } from '../src/services/attendance.js';
+import { officeSite } from '../src/services/location-labels.js';
+import { at } from '../src/utils/time.js';
+import { officeNetworkCheck } from '../src/services/office-network.js';
+
+const config = { to: 'admin@example.com', from: 'attendance@example.com', apiKey: 'test-key' };
+const agent = { id: 'agent', name: 'Example Agent', city: 'Mumbai', role: 'agent' };
+const password = 'test-password';
+const day = '2026-12-11';
+
+test('office network checks use only trusted IP evidence and flag known VPN ranges', () => {
+  const check = officeNetworkCheck({
+    ATTENDANCE_OFFICE_NETWORKS: '203.0.113.0/25,2001:db8:1234::/48',
+    ATTENDANCE_VPN_NETWORKS: '203.0.113.20,198.51.100.0/24',
+    ATTENDANCE_TRUSTED_PROXIES: '127.0.0.1'
+  });
+  const request = (remoteAddress, forwarded) => check({
+    socket: { remoteAddress }, headers: { 'x-real-ip': forwarded }
+  });
+  assert.equal(request('127.0.0.1'), 'unverified');
+  assert.equal(request('198.51.100.5', '203.0.113.10'), 'needs-review');
+  assert.equal(request('203.0.113.20'), 'needs-review');
+  assert.equal(request('::ffff:203.0.113.10'), 'office-verified');
+  assert.equal(request('2001:db8:1234::10'), 'office-verified');
+  assert.equal(request('127.0.0.1', '203.0.113.10'), 'office-verified');
+  assert.equal(request('127.0.0.1', '203.0.113.10, 198.51.100.5'), 'unverified');
+  assert.throws(() => officeNetworkCheck({ ATTENDANCE_TRUSTED_PROXIES: '10.0.0.0/24' }));
+});
+
+test('weekly mail covers the seven completed IST days and only queues once for the admin', async () => {
+  const store = openStore(':memory:');
+  const sunday = '2026-12-13';
+  store.update(data => {
+    data.users.push(agent, { ...agent, id: 'pending', name: 'Pending agent', registeredAt: 1 });
+    for (const day of ['2026-12-05', '2026-12-06', '2026-12-12', sunday]) {
+      data.records[agent.id + '/' + day] = { id: agent.id, day, breaks: [],
+        ...(day === '2026-12-12' ? { disposition: 'working' } : { start: at(day, '10:00'), end: at(day, '19:00') }) };
+    }
+  });
+  enqueueWeeklyAttendance(store, config, at(sunday, '08:59') + 59_999);
+  assert.equal(store.read().adminMail, undefined);
+  enqueueWeeklyAttendance(store, config, at(sunday, '09:00'));
+  enqueueWeeklyAttendance(store, config, at('2026-12-14', '09:00'));
+  const [message, ...duplicates] = Object.values(store.read().adminMail);
+  assert.deepEqual(duplicates, []);
+  assert.equal(message.to, config.to);
+  assert.match(message.subject, /2026-12-06 to 2026-12-12/);
+  assert.match(message.text, /Completed shifts: 1 \| Productive time: 9h 0m \| Missed attendance: 1/);
+  assert.doesNotMatch(message.text, /Pending agent/);
+
+  await deliverAdminMail(store, config, async () => new Response(null, { status: 200 }), at(sunday, '09:00'));
+  enqueueWeeklyAttendance(store, config, at('2026-12-14', '09:00'));
+  assert.deepEqual(store.read().adminMail, {});
+  enqueueWeeklyAttendance(store, config, at('2026-12-21', '09:00'));
+  assert.match(Object.values(store.read().adminMail)[0].subject, /2026-12-13 to 2026-12-19/);
+});
+
+test('Gmail sends admin alerts and approved company agent notices from one mailbox', async () => {
+  const gmail = mailConfig({
+    ATTENDANCE_MAIL_PROVIDER: 'gmail',
+    ATTENDANCE_ADMIN_EMAIL: 'manager@example.com',
+    ATTENDANCE_MAIL_FROM: 'attendance@sportsforlife.in',
+    GMAIL_CLIENT_ID: 'test-id', GMAIL_CLIENT_SECRET: 'test-secret', GMAIL_REFRESH_TOKEN: 'test-refresh'
+  });
+  const store = openStore(':memory:');
+  const now = at(day, '10:00');
+  const approved = { ...agent, id: 'agent@sportsforlife.in', registeredAt: now, approvedAt: now };
+  const pending = { ...agent, id: 'pending@sportsforlife.in', registeredAt: now };
+  store.update(data => {
+    data.users.push(approved, pending);
+    enqueueShiftLogin(data, gmail, approved, { day, start: now });
+    enqueueAgentNotification(data, gmail, approved.id, now, 'Registration approved', ['Your account is ready.']);
+    enqueueAgentNotification(data, gmail, pending.id, now, 'Registration approved', ['Your account is ready.']);
+    enqueueAgentNotification(data, gmail, 'agent@example.com', now, 'Registration approved', ['Your account is ready.']);
+  });
+  assert.equal(Object.keys(store.read().adminMail).length, 2);
+  let tokenRequests = 0;
+  const recipients = [];
+  const send = async (url, options) => {
+    if (url === 'https://oauth2.googleapis.com/token') {
+      tokenRequests++;
+      assert.equal(options.body.get('grant_type'), 'refresh_token');
+      assert.equal(options.body.get('refresh_token'), 'test-refresh');
+      return Response.json({ access_token: 'test-access', expires_in: 3600 });
+    }
+    assert.equal(url, 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send');
+    assert.equal(options.headers.Authorization, 'Bearer test-access');
+    const mime = Buffer.from(JSON.parse(options.body).raw, 'base64url').toString();
+    assert.match(mime, /^From: attendance@sportsforlife\.in\r\n/u);
+    assert.match(mime, /Content-Transfer-Encoding: base64/u);
+    recipients.push(/^To: ([^\r\n]+)/m.exec(mime)[1]);
+    return Response.json({ id: 'test-message' });
+  };
+  await deliverAdminMail(store, gmail, send, now);
+  await deliverAdminMail(store, gmail, send, now);
+  assert.equal(tokenRequests, 1);
+  assert.deepEqual(recipients, ['manager@example.com', approved.id]);
+  assert.deepEqual(store.read().adminMail, {});
+});
+
+test('admin mail covers on-time and late shift starts using the same recipient', async () => {
+  const store = openStore(':memory:');
+  for (const time of ['10:10', '10:11']) {
+    const start = at(day, time);
+    store.update(data => enqueueShiftLogin(data, config, agent, { day, start }));
+    await deliverAdminMail(store, config, async (_, options) => {
+      const message = JSON.parse(options.body);
+      assert.deepEqual(message.to, [config.to]);
+      assert.equal(message.cc, undefined);
+      assert.equal(message.bcc, undefined);
+      assert.match(message.text, time === '10:10' ? /Status: On time/ : /Status: Late for shift/);
+      return new Response(null, { status: 200 });
+    }, start);
+    assert.deepEqual(store.read().adminMail, {});
+  }
+});
+
+test('a failed submission retries with the same provider idempotency key', async () => {
+  const store = openStore(':memory:');
+  const start = at(day, '10:10');
+  store.update(data => enqueueShiftLogin(data, config, agent, { day, start }));
+  let previousKey;
+  await deliverAdminMail(store, config, async (_, options) => {
+    previousKey = options.headers['Idempotency-Key'];
+    return new Response(null, { status: 503 });
+  }, start);
+  assert.ok(store.read().adminMail[previousKey]);
+  await deliverAdminMail(store, config, async (_, options) => {
+    assert.equal(options.headers['Idempotency-Key'], previousKey);
+    return new Response(null, { status: 200 });
+  }, start + 60_000);
+  assert.deepEqual(store.read().adminMail, {});
+});
+
+test('shift actions respect work mode and only successful logins and logouts queue mail', async () => {
+  const store = openStore(':memory:');
+  store.update(data => {
+    data.users.push({ ...agent, ...credentials(password) }, { ...agent, id: 'office-agent', ...credentials(password) });
+  });
+  const server = createServer(async (req, res) => {
+    try {
+      await api(req, res, new URL(req.url, 'http://localhost'), store, config, () => 'needs-review');
+    } catch (error) {
+      res.writeHead(error.status ?? 500).end(error.message);
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const post = (path, payload, cookie) => fetch('http://127.0.0.1:' + server.address().port + '/api/' + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(cookie && { cookie }) },
+      body: JSON.stringify(payload)
+    });
+    const login = await post('sign-in', { id: agent.id, password });
+    assert.ok(login.ok);
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    assert.equal(store.read().adminMail, undefined);
+    const location = { latitude: 19, longitude: 72, accuracy: 50 };
+    assert.equal((await post('attendance', { action: 'login' }, cookie)).status, 400);
+    assert.equal(store.read().adminMail, undefined);
+    assert.equal((await post('attendance', { action: 'login', location }, cookie)).status, 409);
+    const base = 'http://127.0.0.1:' + server.address().port;
+    const dashboard = async () => (await fetch(base + '/api/dashboard', { headers: { cookie } })).json();
+    const { today } = await dashboard();
+    const officeLogin = await post('sign-in', { id: 'office-agent', password });
+    const officeCookie = officeLogin.headers.get('set-cookie').split(';')[0];
+    assert.ok((await post('work-mode', { mode: 'office', day: today }, officeCookie)).ok);
+    const blocked = await post('attendance', { action: 'login', location }, officeCookie);
+    assert.equal(blocked.status, 403);
+    assert.match(await blocked.text(), /outside the 100 m radius of Rustomjee Central Park/);
+    assert.equal(store.read().records['office-agent/' + today].start, undefined);
+    assert.equal(store.read().adminMail, undefined);
+    assert.ok((await post('work-mode', { mode: 'home', day: today }, cookie)).ok);
+    assert.ok((await post('work-mode', { mode: 'home', day: today }, cookie)).ok);
+    assert.equal((await post('work-mode', { mode: 'office', day: today }, cookie)).status, 409);
+    assert.equal((await dashboard()).current.workMode, 'home');
+    assert.equal(store.read().adminMail, undefined);
+    assert.ok((await post('attendance', { action: 'login', location }, cookie)).ok);
+    assert.equal((await post('attendance', { action: 'login', location }, cookie)).status, 409);
+    assert.ok((await post('attendance', { action: 'logout', location }, cookie)).ok);
+    assert.equal((await post('attendance', { action: 'logout', location }, cookie)).status, 409);
+    const messages = Object.values(store.read().adminMail);
+    assert.equal(messages.length, 2);
+    assert.match(messages[0].text, /Shift login: .*IST/);
+    assert.match(messages[1].text, /Shift logout: .*IST/);
+    assert.ok(messages.every(message => message.to === config.to));
+    assert.ok(store.read().records[agent.id + '/' + today].end);
+    assert.equal(store.read().records[agent.id + '/' + today].officeNetwork, undefined);
+    const inside = { latitude: officeSite.latitude, longitude: officeSite.longitude, accuracy: 20 };
+    assert.ok((await post('attendance', { action: 'login', location: inside }, officeCookie)).ok);
+    assert.equal(store.read().records['office-agent/' + today].officeNetwork, 'needs-review');
+    assert.ok((await post('attendance', { action: 'logout', location }, officeCookie)).ok);
+    const laterLogin = await post('sign-in', { id: agent.id, password });
+    const laterCookie = laterLogin.headers.get('set-cookie').split(';')[0];
+    const laterView = await (await fetch(base + '/api/dashboard', { headers: { cookie: laterCookie } })).json();
+    assert.equal(laterView.current.workMode, 'home');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('cumulative breaks alert once, immediately after the 60 minute threshold', () => {
+  const store = openStore(':memory:');
+  const threshold = at(day, '13:50');
+  store.update(data => {
+    data.users.push(agent);
+    data.records.example = {
+      id: agent.id, day, start: at(day, '10:00'), breaks: [
+        { type: 'beforeLunch', start: at(day, '11:00'), end: at(day, '11:10') },
+        { type: 'lunch', start: at(day, '13:00') }
+      ]
+    };
+  });
+  checkActiveBreaks(store, config, threshold);
+  assert.equal(store.read().adminMail, undefined);
+  assert.equal(summarize(store.read().records.example, threshold).breakLimitExceeded, false);
+  checkActiveBreaks(store, config, threshold + 1);
+  checkActiveBreaks(store, config, threshold + 5_000);
+  store.update(data => {
+    const record = data.records.example;
+    record.breaks[1].end = threshold + 10_000;
+    enqueueBreakLimitAlert(data, config, agent, record, threshold + 10_000);
+  });
+  const state = store.read();
+  const messages = Object.values(state.adminMail);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].to, config.to);
+  assert.match(messages[0].subject, /Break limit exceeded/);
+  assert.match(messages[0].text, /60 min 1 sec/);
+  assert.ok(summarize(state.records.example, threshold + 10_000).breakLimitExceeded);
+});
+
+test('admin delivery requires a sender, a single recipient and an API key', () => {
+  assert.equal(mailConfig({}), null);
+  assert.equal(mailConfig({
+    ATTENDANCE_ADMIN_EMAIL: 'admin@example.com, agent@example.com',
+    ATTENDANCE_MAIL_FROM: config.from,
+    RESEND_API_KEY: config.apiKey
+  }), null);
+});

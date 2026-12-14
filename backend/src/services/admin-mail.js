@@ -1,0 +1,184 @@
+import { randomUUID } from 'node:crypto';
+import { at, dayOf } from '../utils/time.js';
+import { dailyBreakLimitMs, summarize, totalBreakMs } from './attendance.js';
+import { sendGmail } from './gmail-mail.js';
+
+const deliveryWindow = 23 * 60 * 60_000;
+const dateTime = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'medium'
+});
+const emailAddress = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
+const agentAddress = email => emailAddress.test(email ?? '') && email.endsWith('@sportsforlife.in');
+
+export function mailConfig(env) {
+  const to = env.ATTENDANCE_ADMIN_EMAIL?.trim();
+  const from = env.ATTENDANCE_MAIL_FROM?.trim();
+  const apiKey = env.RESEND_API_KEY?.trim();
+  if (!emailAddress.test(to ?? '') || !emailAddress.test(from ?? '')) return null;
+  const provider = env.ATTENDANCE_MAIL_PROVIDER?.trim() || 'resend';
+  if (provider === 'gmail') {
+    const clientId = env.GMAIL_CLIENT_ID?.trim();
+    const clientSecret = env.GMAIL_CLIENT_SECRET?.trim();
+    const refreshToken = env.GMAIL_REFRESH_TOKEN?.trim();
+    return clientId && clientSecret && refreshToken ? { provider, to, from, clientId, clientSecret, refreshToken } : null;
+  }
+  if (provider !== 'resend' || !apiKey) return null;
+  return { to, from, apiKey };
+}
+
+function enqueue(data, config, user, time, subject, details, recipient = config.to) {
+  const id = randomUUID();
+  (data.adminMail ??= {})[id] = {
+    id, provider: config.provider ?? 'resend', from: config.from, to: recipient, nextAttempt: time, attempts: 0,
+    subject: 'SFL-portal · ' + subject,
+    text: [
+      ...(user ? ['Agent: ' + user.name + ' (' + user.id + ')', 'City: ' + user.city] : []),
+      ...details
+    ].join('\n')
+  };
+}
+
+export function enqueueWeeklyAttendance(store, config, now = Date.now()) {
+  const dayMs = 86_400_000;
+  const today = dayOf(now);
+  const sunday = at(today, '00:00') - new Date(today + 'T00:00:00Z').getUTCDay() * dayMs;
+  if (now < sunday + 9 * 3_600_000) return;
+  const from = dayOf(sunday - 7 * dayMs);
+  const through = dayOf(sunday - dayMs);
+  if ((store.read().weeklyAttendanceThrough ?? '') >= through) return;
+
+  store.update(data => {
+    if ((data.weeklyAttendanceThrough ?? '') >= through) return;
+    const recordsByAgent = new Map();
+    for (const record of Object.values(data.records)) {
+      if (record.day < from || record.day > through) continue;
+      if (!recordsByAgent.has(record.id)) recordsByAgent.set(record.id, []);
+      recordsByAgent.get(record.id).push(summarize(record, now));
+    }
+    const agents = data.users.filter(user => user.role === 'agent' &&
+      (user.registeredAt == null || user.approvedAt != null))
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+    const details = ['Attendance period: ' + from + ' through ' + through + ' (IST)', '',
+      'Productive hours are totaled from completed shifts. Missed attendance counts scheduled workdays with no login.', ''];
+    for (const agent of agents) {
+      const rows = recordsByAgent.get(agent.id) ?? [];
+      const completed = rows.filter(row => row.end != null);
+      const productive = completed.reduce((sum, row) => sum + (row.productiveMinutes ?? 0), 0);
+      details.push(agent.name + ' (' + agent.city + ')',
+        'Completed shifts: ' + completed.length +
+        ' | Productive time: ' + Math.floor(productive / 60) + 'h ' + productive % 60 + 'm' +
+        ' | Missed attendance: ' + rows.filter(row => row.flags.includes('Missed attendance')).length +
+        ' | Incomplete shifts: ' + rows.filter(row => row.status === 'Incomplete').length +
+        ' | Late logins: ' + rows.filter(row => row.flags.includes('Late login')).length +
+        ' | Approved leave days: ' + rows.filter(row => row.disposition === 'leave').length, '');
+    }
+    if (!agents.length) details.push('No approved agents.');
+    enqueue(data, config, null, now, 'Weekly attendance summary (' + from + ' to ' + through + ')', details);
+    data.weeklyAttendanceThrough = through;
+  });
+}
+
+export function enqueueAgentNotification(data, config, id, now, subject, details) {
+  if (config?.provider !== 'gmail' || !agentAddress(id)) return;
+  const agent = data.users.find(user => user.id === id && user.role === 'agent' &&
+    (user.registeredAt == null || user.approvedAt != null));
+  if (agent) enqueue(data, config, agent, now, subject, details, id);
+}
+
+export function enqueueShiftLogin(data, config, user, record) {
+  const late = record.start > at(record.day, '10:10');
+  enqueue(data, config, user, record.start, late ? 'Late shift login' : 'Shift login', [
+    'Shift login: ' + dateTime.format(record.start) + ' IST',
+    'Status: ' + (late ? 'Late for shift' : 'On time')
+  ]);
+}
+
+export function enqueueShiftLogout(data, config, user, record) {
+  enqueue(data, config, user, record.end, 'Shift logout', [
+    'Shift logout: ' + dateTime.format(record.end) + ' IST'
+  ]);
+}
+
+export function enqueueEmergencyLogout(data, config, user, record, now) {
+  enqueue(data, config, user, now, 'Emergency logout request', [
+    'Shift date: ' + record.day,
+    'Requested at: ' + dateTime.format(now) + ' IST',
+    'Open the SFL-portal manager dashboard to review the request.'
+  ]);
+}
+
+function exceededBreakLimit(record, now) {
+  return record.breakLimitAlertAt == null && totalBreakMs(record, now) > dailyBreakLimitMs;
+}
+
+export function enqueueBreakLimitAlert(data, config, user, record, now) {
+  if (!exceededBreakLimit(record, now)) return;
+  const seconds = Math.ceil(totalBreakMs(record, now) / 1000);
+  record.breakLimitAlertAt = now;
+  enqueue(data, config, user, now, 'Break limit exceeded', [
+    'Shift date: ' + record.day,
+    'Observed at: ' + dateTime.format(now) + ' IST',
+    'Total break time: ' + Math.floor(seconds / 60) + ' min ' + seconds % 60 + ' sec',
+    'Daily allowance: 60 min'
+  ]);
+}
+
+export function checkActiveBreaks(store, config, now = Date.now()) {
+  const today = dayOf(now);
+  const needsAlert = record => record.day === today && record.end == null &&
+    record.breaks.some(item => item.end == null) && exceededBreakLimit(record, now);
+  if (!Object.values(store.read().records).some(needsAlert)) return;
+  store.update(data => {
+    for (const record of Object.values(data.records).filter(needsAlert)) {
+      const agent = data.users.find(user => user.id === record.id && user.role === 'agent');
+      if (agent) enqueueBreakLimitAlert(data, config, agent, record, now);
+    }
+  });
+}
+
+export async function deliverAdminMail(store, config, send = fetch, now = Date.now()) {
+  const eligible = item => (item.provider ?? 'resend') === (config.provider ?? 'resend') &&
+    (item.to === config.to || (config.provider === 'gmail' && agentAddress(item.to))) &&
+    item.from === config.from && item.nextAttempt <= now;
+  if (!Object.values(store.read().adminMail ?? {}).some(eligible)) return;
+
+  const message = store.update(data => {
+    const item = Object.values(data.adminMail ?? {}).find(eligible);
+    if (!item) return;
+    if (item.firstAttempt != null && now - item.firstAttempt >= deliveryWindow) {
+      delete data.adminMail[item.id];
+      console.error('SFL-portal admin email expired after delivery retries:', item.id);
+      return;
+    }
+    item.firstAttempt ??= now;
+    item.attempts++;
+    item.nextAttempt = now + Math.min(60_000 * 2 ** (item.attempts - 1), 60 * 60_000);
+    return item;
+  });
+  if (!message) return;
+
+  const { id, from, to, subject, text } = message;
+  try {
+    const response = config.provider === 'gmail' ? await sendGmail(config, message, send) :
+      await send('https://api.resend.com/emails', {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(10_000),
+      headers: {
+        Authorization: 'Bearer ' + config.apiKey,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': id
+      },
+      body: JSON.stringify({ from, to: [to], subject, text })
+    });
+    await response.body?.cancel();
+    if (!response.ok) {
+      console.error('SFL-portal admin email will retry after HTTP status', response.status, id);
+      return;
+    }
+  } catch {
+    console.error('SFL-portal admin email will retry after a connection error:', id);
+    return;
+  }
+  store.update(data => { delete data.adminMail[id]; });
+}
