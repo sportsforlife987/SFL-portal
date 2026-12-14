@@ -38,16 +38,16 @@ function enqueue(data, config, user, time, subject, details, recipient = config.
   };
 }
 
-export function enqueueWeeklyAttendance(store, config, now = Date.now()) {
+export async function enqueueWeeklyAttendance(store, config, now = Date.now()) {
   const dayMs = 86_400_000;
   const today = dayOf(now);
   const sunday = at(today, '00:00') - new Date(today + 'T00:00:00Z').getUTCDay() * dayMs;
   if (now < sunday + 9 * 3_600_000) return;
   const from = dayOf(sunday - 7 * dayMs);
   const through = dayOf(sunday - dayMs);
-  if ((store.read().weeklyAttendanceThrough ?? '') >= through) return;
+  if (((await store.read()).weeklyAttendanceThrough ?? '') >= through) return;
 
-  store.update(data => {
+  await store.update(data => {
     if ((data.weeklyAttendanceThrough ?? '') >= through) return;
     const recordsByAgent = new Map();
     for (const record of Object.values(data.records)) {
@@ -123,12 +123,12 @@ export function enqueueBreakLimitAlert(data, config, user, record, now) {
   ]);
 }
 
-export function checkActiveBreaks(store, config, now = Date.now()) {
+export async function checkActiveBreaks(store, config, now = Date.now()) {
   const today = dayOf(now);
   const needsAlert = record => record.day === today && record.end == null &&
     record.breaks.some(item => item.end == null) && exceededBreakLimit(record, now);
-  if (!Object.values(store.read().records).some(needsAlert)) return;
-  store.update(data => {
+  if (!Object.values((await store.read()).records).some(needsAlert)) return;
+  await store.update(data => {
     for (const record of Object.values(data.records).filter(needsAlert)) {
       const agent = data.users.find(user => user.id === record.id && user.role === 'agent');
       if (agent) enqueueBreakLimitAlert(data, config, agent, record, now);
@@ -140,9 +140,9 @@ export async function deliverAdminMail(store, config, send = fetch, now = Date.n
   const eligible = item => (item.provider ?? 'resend') === (config.provider ?? 'resend') &&
     (item.to === config.to || (config.provider === 'gmail' && agentAddress(item.to))) &&
     item.from === config.from && item.nextAttempt <= now;
-  if (!Object.values(store.read().adminMail ?? {}).some(eligible)) return;
+  if (!Object.values((await store.read()).adminMail ?? {}).some(eligible)) return;
 
-  const message = store.update(data => {
+  const message = await store.update(data => {
     const item = Object.values(data.adminMail ?? {}).find(eligible);
     if (!item) return;
     if (item.firstAttempt != null && now - item.firstAttempt >= deliveryWindow) {
@@ -180,5 +180,6 @@ export async function deliverAdminMail(store, config, send = fetch, now = Date.n
     console.error('SFL-portal admin email will retry after a connection error:', id);
     return;
   }
-  store.update(data => { delete data.adminMail[id]; });
+  await store.update(data => { delete data.adminMail[id]; });
+  return true;
 }

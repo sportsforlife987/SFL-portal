@@ -43,10 +43,10 @@ test('weekly mail covers the seven completed IST days and only queues once for t
         ...(day === '2026-12-12' ? { disposition: 'working' } : { start: at(day, '10:00'), end: at(day, '19:00') }) };
     }
   });
-  enqueueWeeklyAttendance(store, config, at(sunday, '08:59') + 59_999);
+  await enqueueWeeklyAttendance(store, config, at(sunday, '08:59') + 59_999);
   assert.equal(store.read().adminMail, undefined);
-  enqueueWeeklyAttendance(store, config, at(sunday, '09:00'));
-  enqueueWeeklyAttendance(store, config, at('2026-12-14', '09:00'));
+  await enqueueWeeklyAttendance(store, config, at(sunday, '09:00'));
+  await enqueueWeeklyAttendance(store, config, at('2026-12-14', '09:00'));
   const [message, ...duplicates] = Object.values(store.read().adminMail);
   assert.deepEqual(duplicates, []);
   assert.equal(message.to, config.to);
@@ -55,9 +55,9 @@ test('weekly mail covers the seven completed IST days and only queues once for t
   assert.doesNotMatch(message.text, /Pending agent/);
 
   await deliverAdminMail(store, config, async () => new Response(null, { status: 200 }), at(sunday, '09:00'));
-  enqueueWeeklyAttendance(store, config, at('2026-12-14', '09:00'));
+  await enqueueWeeklyAttendance(store, config, at('2026-12-14', '09:00'));
   assert.deepEqual(store.read().adminMail, {});
-  enqueueWeeklyAttendance(store, config, at('2026-12-21', '09:00'));
+  await enqueueWeeklyAttendance(store, config, at('2026-12-21', '09:00'));
   assert.match(Object.values(store.read().adminMail)[0].subject, /2026-12-13 to 2026-12-19/);
 });
 
@@ -205,7 +205,7 @@ test('shift actions respect work mode and only successful logins and logouts que
   }
 });
 
-test('cumulative breaks alert once, immediately after the 60 minute threshold', () => {
+test('cumulative breaks alert once, immediately after the 60 minute threshold', async () => {
   const store = openStore(':memory:');
   const threshold = at(day, '13:50');
   store.update(data => {
@@ -217,11 +217,11 @@ test('cumulative breaks alert once, immediately after the 60 minute threshold', 
       ]
     };
   });
-  checkActiveBreaks(store, config, threshold);
+  await checkActiveBreaks(store, config, threshold);
   assert.equal(store.read().adminMail, undefined);
   assert.equal(summarize(store.read().records.example, threshold).breakLimitExceeded, false);
-  checkActiveBreaks(store, config, threshold + 1);
-  checkActiveBreaks(store, config, threshold + 5_000);
+  await checkActiveBreaks(store, config, threshold + 1);
+  await checkActiveBreaks(store, config, threshold + 5_000);
   store.update(data => {
     const record = data.records.example;
     record.breaks[1].end = threshold + 10_000;

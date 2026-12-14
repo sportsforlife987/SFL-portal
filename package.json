@@ -1,1 +1,1 @@
-{"name":"sfl-portal","private":true,"type":"module","engines":{"node":">=24"},"scripts":{"start":"node --env-file-if-exists=.env.local backend/src/server.js","test":"node --test"}}
+{"name":"sfl-portal","private":true,"type":"module","engines":{"node":">=24"},"scripts":{"start":"node --env-file-if-exists=.env.local backend/src/server.js","test":"node --test"},"dependencies":{"@vercel/functions":"4.0.0","pg":"8.23.1"}}

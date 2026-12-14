@@ -103,13 +103,14 @@ function correct(record, input, now) {
   Object.assign(record, { start, end, breaks, correctedAt: now, reportedAt: reportTime, original });
 }
 
-export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
+export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
+  { secureCookies = process.env.SECURE_COOKIES === '1' } = {}) {
   const now = Date.now();
   const today = dayOf(now);
   const route = url.pathname;
   const post = req.method === 'POST';
   const token = /(?:^|;\s*)system1=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1];
-  const state = store.read();
+  const state = await store.read();
   const session = token && state.sessions[token];
   const user = session?.expires > now && state.users.find(item => item.id === session.id && !pendingApproval(item));
   if (post) requireInput(!req.headers.origin || new URL(req.headers.origin).host === req.headers.host,
@@ -117,7 +118,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
 
   if (post && route === '/api/register') {
     const input = await body(req);
-    return json(res, createAccount(store, input, 'agent', now));
+    return json(res, await createAccount(store, input, 'agent', now));
   }
   if (post && route === '/api/sign-in') {
     const input = await body(req);
@@ -127,19 +128,19 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
       matches(input.password, account), 'Check your work email or username and password.', 401);
     requireInput(!pendingApproval(account), 'Your account is awaiting admin approval.', 403);
     const next = randomBytes(32).toString('hex');
-    store.update(data => {
+    await store.update(data => {
       for (const [id, entry] of Object.entries(data.sessions)) {
         if (entry.expires <= now || id === token) delete data.sessions[id];
       }
       data.sessions[next] = { id: account.id, expires: now + 24 * hour };
     });
     res.setHeader('Set-Cookie', 'system1=' + next + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400' +
-      (process.env.SECURE_COOKIES === '1' ? '; Secure' : ''));
+      (secureCookies ? '; Secure' : ''));
     return json(res, safeUser(account));
   }
   requireInput(user, 'Sign in to continue.', 401);
   if (post && route === '/api/sign-out') {
-    store.update(data => { delete data.sessions[token]; });
+    await store.update(data => { delete data.sessions[token]; });
     res.setHeader('Set-Cookie', 'system1=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
     return json(res, {});
   }
@@ -195,7 +196,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
   requireInput(post, 'Endpoint unavailable.', 404);
   const input = await body(req);
   if (route === '/api/acknowledge' && user.role === 'agent') {
-    store.update(data => {
+    await store.update(data => {
       const account = data.users.find(item => item.id === user.id);
       account.acknowledgedAt ??= now;
     });
@@ -204,7 +205,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
   if (route === '/api/work-mode' && user.role === 'agent') {
     requireInput(['office', 'home'].includes(input.mode), 'Choose Office or Work from home.');
     requireInput(input.day === today, 'The date changed. Reload the page and choose today’s work location.', 409);
-    store.update(data => {
+    await store.update(data => {
       const id = key(user.id, today);
       const record = data.records[id] ??= newRecord(user.id, today);
       requireInput(record.disposition !== 'leave', 'Your attendance is marked as approved leave today.', 409);
@@ -217,7 +218,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
   if (route === '/api/screen-inactivity' && user.role === 'agent') {
     requireInput(input.day === today && ['active', 'idle', 'locked', 'closed'].includes(input.state) &&
       typeof input.tabId === 'string' && /^[a-f0-9-]{36}$/u.test(input.tabId), 'Invalid screen inactivity update.');
-    return json(res, store.update(data => {
+    return json(res, await store.update(data => {
       const record = data.records[key(user.id, today)];
       requireInput(record?.start != null && record.end == null, 'An active shift is required.', 409);
       recordScreenTracking(record, input.state, now, input.tabId);
@@ -231,7 +232,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
     const locationField = input.action === 'login' ? 'loginLocation' :
       input.action === 'logout' ? 'logoutLocation' : null;
     const location = locationField && shiftLocation(input.location);
-    store.update(data => {
+    await store.update(data => {
       const id = key(user.id, today);
       const record = data.records[id] ??= newRecord(user.id, today);
       requireInput(input.action !== 'login' || record.workMode, 'Choose where you’re working today before logging in for your shift.', 409);
@@ -257,7 +258,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
     const reason = typeof input.reason === 'string' && input.reason.trim();
     requireInput(input.day === today, 'The date changed. Reload the page and try again.', 409);
     requireInput(reason && reason.length <= 300, 'Enter a brief reason of up to 300 characters.');
-    store.update(data => {
+    await store.update(data => {
       const record = data.records[key(user.id, today)];
       requireInput(record?.start != null && record.end == null, 'An active shift is required.', 409);
       requireInput(!record.emergencyLogout, 'An emergency logout request already exists for this shift.', 409);
@@ -274,7 +275,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
     requireInput(input.day === today && reason && reason.length <= 300,
       'Choose today and enter a brief reason of up to 300 characters.');
     const proposal = { start: input.start, end: input.end, breaks: input.breaks, reportedAt: new Date(now).toISOString() };
-    store.update(data => {
+    await store.update(data => {
       const record = data.records[key(user.id, today)] ??= newRecord(user.id, today);
       requireInput(record.disposition !== 'leave', 'This date is marked as approved leave.', 409);
       requireInput(!record.correctionRequest || record.correctionRequest.status === 'declined',
@@ -288,7 +289,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
   if (route === '/api/decide-correction') {
     requireInput(validDay(input.day) && typeof input.id === 'string' && ['approved', 'declined'].includes(input.decision),
       'Choose Approve or Decline for a valid request.');
-    store.update(data => {
+    await store.update(data => {
       const record = data.records[key(input.id, input.day)];
       const request = record?.correctionRequest;
       requireInput(request?.status === 'pending', 'This request is no longer pending.', 409);
@@ -310,7 +311,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
   if (route === '/api/decide-emergency-logout') {
     requireInput(validDay(input.day) && typeof input.id === 'string' && ['approved', 'declined'].includes(input.decision),
       'Choose Approve or Decline for a valid request.');
-    store.update(data => {
+    await store.update(data => {
       const request = data.records[key(input.id, input.day)]?.emergencyLogout;
       requireInput(request?.status === 'pending', 'This request is no longer pending.', 409);
       Object.assign(request, { status: input.decision, decidedAt: now, decidedBy: user.id });
@@ -322,10 +323,10 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
     return json(res, {});
   }
   if (route === '/api/agents') {
-    return json(res, createAccount(store, input, input.role ?? 'agent'));
+    return json(res, await createAccount(store, input, input.role ?? 'agent'));
   }
   if (route === '/api/approve-agent') {
-    store.update(data => {
+    await store.update(data => {
       const account = data.users.find(item => item.id === input.id && item.role === 'agent');
       requireInput(account && account.registeredAt != null, 'Registration request was not found.', 404);
       if (pendingApproval(account)) {
@@ -343,7 +344,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
     requireInput(validDay(input.start) && validDay(input.live) &&
       at(input.live, '00:00') - at(input.start, '00:00') === 7 * 24 * hour,
       'The go-live date must be seven days after the trial starts.');
-    store.update(data => { data.trial = { start: input.start, live: input.live }; });
+    await store.update(data => { data.trial = { start: input.start, live: input.live }; });
     return json(res, {});
   }
   requireInput(route === '/api/review', 'Endpoint unavailable.', 404);
@@ -352,7 +353,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork) {
     'Choose an agent and a valid date.');
   const note = typeof input.note === 'string' && input.note.trim();
   requireInput(note && note.length <= 1000, 'Enter a review note of up to 1,000 characters.');
-  store.update(data => {
+  await store.update(data => {
     const review = { action: input.action, value: input.value, note, at: now, by: user.id };
     if (input.action === 'roster-week') {
       const off = at(input.day, '00:00');

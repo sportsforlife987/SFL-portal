@@ -64,10 +64,10 @@ server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1',
       try {
         const now = Date.now();
         if (now >= nextWeeklyCheck) {
-          enqueueWeeklyAttendance(store, adminMail, now);
+          await enqueueWeeklyAttendance(store, adminMail, now);
           nextWeeklyCheck = now + 60_000;
         }
-        checkActiveBreaks(store, adminMail);
+        await checkActiveBreaks(store, adminMail);
         await deliverAdminMail(store, adminMail);
       } catch (error) {
         console.error(error);
