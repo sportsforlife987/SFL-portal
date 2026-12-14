@@ -104,10 +104,11 @@ function correct(record, input, now) {
 }
 
 export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
-  { secureCookies = process.env.SECURE_COOKIES === '1' } = {}) {
+  { secureCookies = process.env.SECURE_COOKIES === '1', managerEmail = process.env.MANAGER_EMAIL } = {}) {
   const now = Date.now();
   const today = dayOf(now);
   const route = url.pathname;
+  const managerLogin = normalizeUsername(managerEmail);
   const post = req.method === 'POST';
   const token = /(?:^|;\s*)system1=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1];
   const state = await store.read();
@@ -118,12 +119,15 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
 
   if (post && route === '/api/register') {
     const input = await body(req);
+    requireInput(!managerLogin || normalizeUsername(input.id) !== managerLogin, 'That work email is reserved.', 409);
     return json(res, await createAccount(store, input, 'agent', now));
   }
   if (post && route === '/api/sign-in') {
     const input = await body(req);
     const id = normalizeUsername(input.id);
-    const account = state.users.find(item => item.id === id);
+    const account = managerLogin && id === managerLogin ?
+      state.users.find(item => item.id === 'manager' && item.role === 'manager') :
+      state.users.find(item => item.id === id);
     requireInput(account && typeof input.password === 'string' && input.password.length <= 256 &&
       matches(input.password, account), 'Check your work email or username and password.', 401);
     requireInput(!pendingApproval(account), 'Your account is awaiting admin approval.', 403);
@@ -323,6 +327,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     return json(res, {});
   }
   if (route === '/api/agents') {
+    requireInput(!managerLogin || normalizeUsername(input.id) !== managerLogin, 'That work email is reserved.', 409);
     return json(res, await createAccount(store, input, input.role ?? 'agent'));
   }
   if (route === '/api/approve-agent') {

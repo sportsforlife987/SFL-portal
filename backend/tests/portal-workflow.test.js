@@ -9,6 +9,7 @@ test('portal workflow from registration through shift, tracking, approval, corre
   const day = '2026-12-14';
   const password = 'fixture-password-only';
   const agent = 'workflow.agent@sportsforlife.in';
+  const managerEmail = 'roopesh.kumar@sportsforlife.in';
   const agentLocation = { latitude: 19, longitude: 72, accuracy: 30 };
   const store = openStore(':memory:');
   let now = at(day, '10:00');
@@ -19,7 +20,7 @@ test('portal workflow from registration through shift, tracking, approval, corre
   ));
   const server = createServer(async (req, res) => {
     try {
-      await api(req, res, new URL(req.url, 'http://localhost'), store);
+      await api(req, res, new URL(req.url, 'http://localhost'), store, undefined, undefined, { managerEmail });
     } catch (error) {
       res.writeHead(error.status ?? 500).end(error.message);
     }
@@ -39,9 +40,11 @@ test('portal workflow from registration through shift, tracking, approval, corre
   const signIn = (id, expected) => call('sign-in', { id, password }, undefined, expected);
 
   await call('dashboard', undefined, undefined, 401);
+  await call('register', { id: managerEmail, name: 'Fixture agent', city: 'Mumbai', password }, undefined, 409);
   await call('register', { id: agent, name: 'Fixture agent', city: 'Mumbai', password });
   await signIn(agent, 403);
-  const { cookie: manager } = await signIn('manager');
+  const { data: managerAccount, cookie: manager } = await signIn(managerEmail.toUpperCase());
+  assert.equal(managerAccount.role, 'manager');
   assert.equal((await call('dashboard', undefined, manager)).data.pendingAgents[0].id, agent);
   await call('approve-agent', { id: agent }, manager);
   const { cookie } = await signIn(agent);

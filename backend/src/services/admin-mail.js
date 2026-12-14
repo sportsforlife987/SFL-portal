@@ -3,7 +3,7 @@ import { at, dayOf } from '../utils/time.js';
 import { dailyBreakLimitMs, summarize, totalBreakMs } from './attendance.js';
 import { sendGmail } from './gmail-mail.js';
 
-const deliveryWindow = 23 * 60 * 60_000;
+const deliveryWindow = config => (config.provider === 'gmail' ? 47 : 23) * 60 * 60_000;
 const dateTime = new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'medium'
 });
@@ -145,7 +145,7 @@ export async function deliverAdminMail(store, config, send = fetch, now = Date.n
   const message = await store.update(data => {
     const item = Object.values(data.adminMail ?? {}).find(eligible);
     if (!item) return;
-    if (item.firstAttempt != null && now - item.firstAttempt >= deliveryWindow) {
+    if (item.firstAttempt != null && now - item.firstAttempt >= deliveryWindow(config)) {
       delete data.adminMail[item.id];
       console.error('SFL-portal admin email expired after delivery retries:', item.id);
       return;
