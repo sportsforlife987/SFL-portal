@@ -47,12 +47,11 @@ async function handler(request) {
       if (request.method !== 'GET' || !secret || request.headers.get('authorization') !== 'Bearer ' + secret) {
         return new Response(null, { status: 401, headers });
       }
-      if (mail) {
-        const store = await storeForDeployment();
-        await enqueueWeeklyAttendance(store, mail);
-        await checkActiveBreaks(store, mail);
-        await deliverMail(store, 5);
-      }
+      if (!mail) return new Response('Production email is not configured.', { status: 503, headers });
+      const store = await storeForDeployment();
+      await enqueueWeeklyAttendance(store, mail);
+      await checkActiveBreaks(store, mail);
+      await deliverMail(store, 4);
       return new Response(null, { status: 204, headers });
     }
     const store = await storeForDeployment();

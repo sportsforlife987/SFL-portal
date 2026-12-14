@@ -1,0 +1,36 @@
+name: Process attendance email queue
+
+on:
+  schedule:
+    - cron: '0,30 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: attendance-mail-cron
+  cancel-in-progress: false
+
+jobs:
+  process-mail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Call the production mail endpoint
+        shell: bash
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CRON_SECRET" || ! "$APP_URL" =~ ^https://[a-zA-Z0-9][a-zA-Z0-9.-]+/?$ ]]; then
+            echo "Set the APP_URL and CRON_SECRET repository secrets before running this workflow."
+            exit 1
+          fi
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --proto '=https' --connect-timeout 10 --max-time 65 \
+            --header "Authorization: Bearer $CRON_SECRET" "${APP_URL%/}/api/mail-cron")
+          if [[ "$status" != 204 ]]; then
+            echo "SFL-portal mail endpoint returned HTTP $status."
+            exit 1
+          fi
