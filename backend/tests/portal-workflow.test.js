@@ -55,7 +55,7 @@ test('portal workflow from registration through shift, tracking, approval, corre
   await call('attendance', { action: 'login', location: agentLocation }, cookie);
   const live = (await call('dashboard?from=2026-11-01&to=2026-11-30', undefined, manager)).data;
   assert.deepEqual(live.liveAgents, [
-    { id: agent, name: 'Fixture agent', city: 'Mumbai', status: 'Working', workMode: 'home' }
+    { id: agent, name: 'Fixture agent', city: 'Mumbai', status: 'Working', workMode: 'home', start: now }
   ]);
   assert.deepEqual((await call('dashboard', undefined, cookie)).data.liveAgents, []);
 
@@ -99,4 +99,39 @@ test('portal workflow from registration through shift, tracking, approval, corre
   assert.ok(!report[0].flags.includes('Early logout'));
   assert.equal(report[0].emergencyLogout, undefined);
   assert.equal(report[0].correctionRequest, undefined);
+
+  const agents = Array.from({ length: 12 }, (_, index) => ({
+    id: `concurrency.agent${index + 1}@sportsforlife.in`,
+    name: `Concurrency agent ${index + 1}`,
+    city: 'Mumbai',
+    password
+  }));
+  await Promise.all(agents.map(account => call('register', account)));
+  await Promise.all(agents.map(({ id }) => call('approve-agent', { id }, manager)));
+  const signIns = await Promise.all(agents.map(({ id }) => signIn(id)));
+  const cookies = signIns.map(session => session.cookie);
+  assert.ok(cookies.every(Boolean));
+  assert.equal(new Set(cookies).size, agents.length);
+
+  await Promise.all(cookies.map(async session => {
+    await call('acknowledge', {}, session);
+    await call('work-mode', { day, mode: session === cookies[0] ? 'office' : 'home' }, session);
+  }));
+  const { officeSite } = live;
+  const point = { latitude: officeSite.latitude + 0.00045, longitude: officeSite.longitude, accuracy: 12 };
+  await Promise.all(cookies.map(session => call('attendance', {
+    action: 'login', location: session === cookies[0] ? point : agentLocation
+  }, session)));
+  const afterCheckIn = (await call('dashboard', undefined, manager)).data.liveAgents;
+  assert.equal(officeSite.name, 'Rustomjee Central Park');
+  assert.equal(officeSite.radiusMetres, 100);
+  assert.deepEqual(afterCheckIn.find(entry => entry.id === agents[0].id).loginLocation,
+    { ...point, officeDistance: 50, withinOfficeRadius: true });
+  const workingIds = afterCheckIn.filter(entry => entry.status === 'Working').map(entry => entry.id);
+  assert.deepEqual(workingIds.sort(), agents.map(({ id }) => id).sort());
+
+  await Promise.all(cookies.map(session => call('attendance', { action: 'break-start', type: 'beforeLunch' }, session)));
+  const afterBreak = (await call('dashboard', undefined, manager)).data.liveAgents;
+  const onBreakIds = afterBreak.filter(entry => entry.status === 'On break').map(entry => entry.id);
+  assert.deepEqual(onBreakIds.sort(), agents.map(({ id }) => id).sort());
 });

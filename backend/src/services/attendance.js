@@ -22,7 +22,7 @@ function timeOutsideManualBreaks(record, intervals, cutoff) {
   }, 0);
 }
 
-function screenInactivityMs(record, now) {
+export function screenInactivityMs(record, now) {
   const cutoff = attendanceCutoff(record, now);
   return timeOutsideManualBreaks(record, (record.screenInactivity ?? []).map(interval => ({
     start: interval.start, end: interval.end ?? (interval.locked ? cutoff : interval.lastSeen)

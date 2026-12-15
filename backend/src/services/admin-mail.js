@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { at, dayOf } from '../utils/time.js';
-import { dailyBreakLimitMs, summarize, totalBreakMs } from './attendance.js';
+import { dailyBreakLimitMs, screenInactivityMs, summarize, totalBreakMs } from './attendance.js';
 import { sendGmail } from './gmail-mail.js';
 
 const deliveryWindow = config => (config.provider === 'gmail' ? 47 : 23) * 60 * 60_000;
@@ -85,6 +85,13 @@ export function enqueueAgentNotification(data, config, id, now, subject, details
   if (agent) enqueue(data, config, agent, now, subject, details, id);
 }
 
+export function enqueueRegistration(data, config, user) {
+  enqueue(data, config, user, user.registeredAt, 'New agent registration', [
+    'Registered at: ' + dateTime.format(user.registeredAt) + ' IST',
+    'Review the request in Team attendance under Registrations.'
+  ]);
+}
+
 export function enqueueShiftLogin(data, config, user, record) {
   const late = record.start > at(record.day, '10:10');
   enqueue(data, config, user, record.start, late ? 'Late shift login' : 'Shift login', [
@@ -123,15 +130,33 @@ export function enqueueBreakLimitAlert(data, config, user, record, now) {
   ]);
 }
 
-export async function checkActiveBreaks(store, config, now = Date.now()) {
+function pendingIdleAlerts(record, now) {
+  const elapsed = screenInactivityMs(record, now);
+  return [30, 60].filter(minutes => elapsed > minutes * 60_000 && !record.idleAlerts?.[minutes]);
+}
+
+export function enqueueTimeAlerts(data, config, user, record, now) {
+  enqueueBreakLimitAlert(data, config, user, record, now);
+  for (const minutes of pendingIdleAlerts(record, now)) {
+    (record.idleAlerts ??= {})[minutes] = now;
+    enqueue(data, config, user, now, 'Screen idle time exceeded ' + minutes + ' minutes', [
+      'Shift date: ' + record.day,
+      'Observed at: ' + dateTime.format(now) + ' IST',
+      'Total screen idle time: ' + (screenInactivityMs(record, now) / 60_000).toFixed(1) + ' minutes',
+      'Recorded breaks are excluded from this total.'
+    ]);
+  }
+}
+
+export async function checkActiveShifts(store, config, now = Date.now()) {
   const today = dayOf(now);
   const needsAlert = record => record.day === today && record.end == null &&
-    record.breaks.some(item => item.end == null) && exceededBreakLimit(record, now);
+    record.start != null && (exceededBreakLimit(record, now) || pendingIdleAlerts(record, now).length > 0);
   if (!Object.values((await store.read()).records).some(needsAlert)) return;
   await store.update(data => {
     for (const record of Object.values(data.records).filter(needsAlert)) {
       const agent = data.users.find(user => user.id === record.id && user.role === 'agent');
-      if (agent) enqueueBreakLimitAlert(data, config, agent, record, now);
+      if (agent) enqueueTimeAlerts(data, config, agent, record, now);
     }
   });
 }

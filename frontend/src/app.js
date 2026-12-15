@@ -362,7 +362,7 @@ function officeNetworkLabel(status) {
   return '';
 }
 
-function liveAttendance(agents) {
+function liveAttendance(agents, officeSite) {
   const order = ['Working', 'Screen inactivity', 'On break', 'Not started', 'Logged out', 'off', 'leave'];
   const statuses = {
     'Screen inactivity': 'Away', 'Not started': 'Not logged in',
@@ -380,12 +380,14 @@ function liveAttendance(agents) {
       ${summary.map(([status, label]) => `<div><dt><span class="board-dot" data-status="${status}"></span>${label}</dt>
         <dd>${counts.get(status) ?? 0}</dd></div>`).join('')}
     </dl><div class="table-wrap board-table" role="region" aria-labelledby="live-attendance-title" tabindex="0">
-      <table><thead><tr><th scope="col">Agent</th><th scope="col">Status</th><th scope="col">Work location</th></tr></thead>
+      <table><thead><tr><th scope="col">Agent</th><th scope="col">Status</th><th scope="col">Work location</th><th scope="col">Login location</th></tr></thead>
       <tbody>${sorted.map(agent => `<tr>
         <th scope="row"><span class="board-agent-name">${esc(agent.name)}</span>
           <small>${esc(agent.city)} · ${esc(agent.id)}</small></th>
         <td><span class="presence-status" data-status="${esc(agent.status)}">${esc(statuses[agent.status] ?? agent.status)}</span></td>
         <td>${workModeLabel(agent.workMode)}${officeNetworkLabel(agent.officeNetwork)}</td>
+        <td>${agent.workMode === 'home' && agent.start != null ? 'Home' :
+          locationLabel(agent.loginLocation, agent.start, agent.workMode, officeSite)}</td>
       </tr>`).join('')}</tbody></table>
     </div>` : '<p class="subtle">Approved agents will appear here.</p>'}`;
 }
@@ -456,7 +458,7 @@ function managerDashboard(data) {
           role="img" aria-label="New updates" hidden></span>` : ''}
       </button>`).join('')}
     </div>
-    <section class="panel" ${managerPanel('overview')}><div id="live-attendance">${liveAttendance(data.liveAgents)}</div></section>
+    <section class="panel" ${managerPanel('overview')}><div id="live-attendance">${liveAttendance(data.liveAgents, data.officeSite)}</div></section>
     <section class="panel" ${managerPanel('registrations')}><div id="pending-registrations">${pendingRegistrations(data.pendingAgents)}</div></section>
     <section class="panel" ${managerPanel('emergency')}><div id="emergency-logout-requests">${emergencyLogoutRequests(data)}</div></section>
     <section class="panel" ${managerPanel('corrections')}><div id="correction-requests">${managerCorrections(data)}</div></section>
@@ -761,7 +763,7 @@ async function refreshDashboard() {
       const live = document.querySelector('#live-attendance');
       if (live && JSON.stringify(data.liveAgents) !== JSON.stringify(view.liveAgents)) {
         view.liveAgents = data.liveAgents;
-        live.innerHTML = liveAttendance(data.liveAgents);
+        live.innerHTML = liveAttendance(data.liveAgents, data.officeSite);
       }
       if (approvals.isConnected && JSON.stringify(data.pendingAgents) !== JSON.stringify(view.pendingAgents)) {
         view.pendingAgents = data.pendingAgents;

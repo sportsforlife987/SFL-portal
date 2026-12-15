@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { api } from '../src/routes/api.js';
 import { credentials, openStore } from '../src/models/store.js';
-import { checkActiveBreaks, deliverAdminMail, enqueueAgentNotification, enqueueBreakLimitAlert, enqueueShiftLogin, enqueueWeeklyAttendance, mailConfig } from '../src/services/admin-mail.js';
+import { checkActiveShifts, deliverAdminMail, enqueueAgentNotification, enqueueBreakLimitAlert, enqueueShiftLogin, enqueueWeeklyAttendance, mailConfig } from '../src/services/admin-mail.js';
 import { summarize } from '../src/services/attendance.js';
 import { officeSite } from '../src/services/location-labels.js';
 import { at } from '../src/utils/time.js';
@@ -195,6 +195,19 @@ test('shift actions respect work mode and only successful logins and logouts que
     const inside = { latitude: officeSite.latitude, longitude: officeSite.longitude, accuracy: 20 };
     assert.ok((await post('attendance', { action: 'login', location: inside }, officeCookie)).ok);
     assert.equal(store.read().records['office-agent/' + today].officeNetwork, 'needs-review');
+    const request = { day: today, reason: 'Fixture request' };
+    assert.ok((await post('emergency-logout', request, officeCookie)).ok);
+    assert.equal((await post('emergency-logout', request, officeCookie)).status, 409);
+    const registration = { id: 'new.agent@sportsforlife.in', name: 'New agent', city: 'Mumbai', password };
+    assert.ok((await post('register', registration)).ok);
+    assert.equal((await post('register', registration)).status, 409);
+    const alerts = Object.values(store.read().adminMail);
+    assert.equal(alerts.filter(item => item.subject.endsWith('Emergency logout request')).length, 1);
+    const registrations = alerts.filter(item => item.subject.endsWith('New agent registration'));
+    assert.equal(registrations.length, 1);
+    assert.ok(registrations[0].text.includes(registration.id));
+    assert.ok(!registrations[0].text.includes(password));
+    assert.ok(alerts.every(item => item.to === config.to));
     assert.ok((await post('attendance', { action: 'logout', location }, officeCookie)).ok);
     const laterLogin = await post('sign-in', { id: agent.id, password });
     const laterCookie = laterLogin.headers.get('set-cookie').split(';')[0];
@@ -202,6 +215,29 @@ test('shift actions respect work mode and only successful logins and logouts que
     assert.equal(laterView.current.workMode, 'home');
   } finally {
     await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('idle alerts exclude breaks and fire once above each cumulative daily threshold', async () => {
+  const store = openStore(':memory:');
+  const start = at(day, '10:00');
+  const min = 60_000;
+  store.update(data => {
+    data.users.push(agent);
+    data.records.example = { id: agent.id, day, start,
+      breaks: [{ start: start + 10 * min, end: start + 15 * min }],
+      screenInactivity: [{ start, end: start + 20 * min }, { start: start + 25 * min, locked: true }] };
+  });
+  for (const [index, limit] of [30, 60].entries()) {
+    const boundary = start + (limit + 10) * min;
+    await checkActiveShifts(store, config, boundary);
+    assert.equal(Object.keys(store.read().adminMail ?? {}).length, index);
+    await checkActiveShifts(store, config, boundary + 1);
+    await checkActiveShifts(store, config, boundary + 5000);
+    const alerts = Object.values(store.read().adminMail);
+    assert.equal(alerts.length, index + 1);
+    assert.equal(alerts[index].to, config.to);
+    assert.ok(alerts[index].subject.endsWith(limit + ' minutes'));
   }
 });
 
@@ -217,11 +253,11 @@ test('cumulative breaks alert once, immediately after the 60 minute threshold', 
       ]
     };
   });
-  await checkActiveBreaks(store, config, threshold);
+  await checkActiveShifts(store, config, threshold);
   assert.equal(store.read().adminMail, undefined);
   assert.equal(summarize(store.read().records.example, threshold).breakLimitExceeded, false);
-  await checkActiveBreaks(store, config, threshold + 1);
-  await checkActiveBreaks(store, config, threshold + 5_000);
+  await checkActiveShifts(store, config, threshold + 1);
+  await checkActiveShifts(store, config, threshold + 5_000);
   store.update(data => {
     const record = data.records.example;
     record.breaks[1].end = threshold + 10_000;

@@ -72,7 +72,9 @@ RESEND_API_KEY=your-resend-api-key
 
 Restart SFL-portal after saving the settings. Only the configured admin address receives these emails.
 
-- **Shift login** includes the agent's details, login time in IST, and on-time or late status.
+- **New agent registration** identifies the applicant awaiting approval.
+- **Shift login** includes the agent's details and login time in IST. Logins after 10:10 AM IST generate one **Late shift login** email instead.
+- **Screen idle time** triggers separate alerts after 30 and 60 cumulative minutes per shift, excluding recorded breaks. Each threshold triggers once.
 - **Shift logout** includes the agent's details and logout time in IST.
 - **Break limit exceeded** is sent once per shift when total break time goes over 60 minutes, including an active break. The admin report displays a red label in the Breaks column.
 - **Emergency logout request** directs the admin to the portal to review the request.

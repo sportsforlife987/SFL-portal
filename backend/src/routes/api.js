@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { credentials, matches } from '../models/store.js';
 import { at, dayOf, validDay } from '../utils/time.js';
 import { breakTypes, changeStatus, recordScreenTracking, summarize } from '../services/attendance.js';
-import { enqueueAgentNotification, enqueueBreakLimitAlert, enqueueEmergencyLogout, enqueueShiftLogin, enqueueShiftLogout } from '../services/admin-mail.js';
+import { enqueueAgentNotification, enqueueRegistration, enqueueTimeAlerts, enqueueEmergencyLogout, enqueueShiftLogin, enqueueShiftLogout } from '../services/admin-mail.js';
 import { labelLocation, officeSite } from '../services/location-labels.js';
 
 const hour = 3_600_000;
@@ -44,7 +44,7 @@ function normalizeUsername(value) {
   return typeof value === 'string' ? value.normalize('NFC').trim().replace(/ +/g, ' ').toLowerCase() : '';
 }
 
-function createAccount(store, { id: username, name, city, password }, role, registeredAt) {
+function createAccount(store, { id: username, name, city, password }, role, registeredAt, adminMail) {
   const id = normalizeUsername(username);
   if (role === 'agent') {
     requireInput(id.split('@')[0].length <= 64 && /^[a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*@sportsforlife\.in$/u.test(id),
@@ -63,6 +63,7 @@ function createAccount(store, { id: username, name, city, password }, role, regi
       role === 'agent' ? 'That work email is already registered.' : 'That username is already registered.', 409);
     const account = { id, name: name.trim(), city, role, registeredAt, ...credentials(password) };
     data.users.push(account);
+    if (adminMail && pendingApproval(account)) enqueueRegistration(data, adminMail, account);
     return safeUser(account);
   });
 }
@@ -120,7 +121,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
   if (post && route === '/api/register') {
     const input = await body(req);
     requireInput(!managerLogin || normalizeUsername(input.id) !== managerLogin, 'That work email is reserved.', 409);
-    return json(res, await createAccount(store, input, 'agent', now));
+    return json(res, await createAccount(store, input, 'agent', now, adminMail));
   }
   if (post && route === '/api/sign-in') {
     const input = await body(req);
@@ -181,8 +182,9 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       agents: agents.map(safeUser),
       liveAgents: user.role === 'manager' ? agents.map(({ id, name, city }) => {
         const record = state.records[key(id, today)] ?? newRecord(id, today);
-        const { status, workMode, inactivityActive } = summarize(record, now);
+        const { status, workMode, inactivityActive, loginLocation } = summarize(record, now);
         return { id, name, city, status: inactivityActive ? 'Screen inactivity' : status, workMode,
+          start: record.start, loginLocation: workMode === 'office' ? loginLocation : undefined,
           officeNetwork: record.officeNetwork };
       }) : [],
       pendingAgents: user.role === 'manager' ? state.users.filter(pendingApproval).map(safeUser) : [],
@@ -226,6 +228,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       const record = data.records[key(user.id, today)];
       requireInput(record?.start != null && record.end == null, 'An active shift is required.', 409);
       recordScreenTracking(record, input.state, now, input.tabId);
+      if (adminMail) enqueueTimeAlerts(data, adminMail, user, record, now);
       const { inactivityActive, inactivitySeconds, productiveMinutes, breakMinutes, breakTimeCritical,
         trackingGaps, untrackedSeconds } = summarize(record, now);
       return { inactivityActive, inactivitySeconds, productiveMinutes, breakMinutes, breakTimeCritical,
@@ -254,7 +257,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       }
       if (input.action === 'login' && adminMail) enqueueShiftLogin(data, adminMail, user, record);
       if (input.action === 'logout' && adminMail) enqueueShiftLogout(data, adminMail, user, record);
-      if (input.action === 'break-end' && adminMail) enqueueBreakLimitAlert(data, adminMail, user, record, now);
+      if (adminMail) enqueueTimeAlerts(data, adminMail, user, record, now);
     });
     return json(res, {});
   }
