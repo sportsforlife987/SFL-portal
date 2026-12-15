@@ -134,4 +134,16 @@ test('portal workflow from registration through shift, tracking, approval, corre
   const afterBreak = (await call('dashboard', undefined, manager)).data.liveAgents;
   const onBreakIds = afterBreak.filter(entry => entry.status === 'On break').map(entry => entry.id);
   assert.deepEqual(onBreakIds.sort(), agents.map(({ id }) => id).sort());
+  const target = { id: agents[0].id };
+  await call('remove-agent', target, management, 403);
+  await call('remove-agent', target, cookies[0], 403);
+  await call('remove-agent', { id: 'manager' }, manager, 404);
+  await call('remove-agent', target, manager);
+  await call('dashboard', undefined, cookies[0], 401);
+  await signIn(target.id, 401);
+  await call('register', agents[0], undefined, 409);
+  const overview = (await call('dashboard', undefined, manager)).data;
+  assert.ok(!overview.liveAgents.some(entry => entry.id === target.id));
+  assert.ok(overview.formerAgents.some(entry => entry.id === target.id));
+  assert.ok(overview.rows.some(entry => entry.id === target.id));
 });

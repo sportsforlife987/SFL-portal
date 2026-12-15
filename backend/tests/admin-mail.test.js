@@ -65,6 +65,7 @@ test('Gmail sends admin alerts and approved company agent notices from one mailb
   const gmail = mailConfig({
     ATTENDANCE_MAIL_PROVIDER: 'gmail',
     ATTENDANCE_ADMIN_EMAIL: 'manager@example.com',
+    ATTENDANCE_ADMIN_COPY: 'copy@example.com',
     ATTENDANCE_MAIL_FROM: 'attendance@sportsforlife.in',
     GMAIL_CLIENT_ID: 'test-id', GMAIL_CLIENT_SECRET: 'test-secret', GMAIL_REFRESH_TOKEN: 'test-refresh'
   });
@@ -94,6 +95,8 @@ test('Gmail sends admin alerts and approved company agent notices from one mailb
     const mime = Buffer.from(JSON.parse(options.body).raw, 'base64url').toString();
     assert.match(mime, /^From: attendance@sportsforlife\.in\r\n/u);
     assert.match(mime, /Content-Transfer-Encoding: base64/u);
+    if (mime.includes('To: manager@example.com')) assert.match(mime, /^Cc: copy@example\.com\r?$/m);
+    else assert.doesNotMatch(mime, /^Cc:/m);
     recipients.push(/^To: ([^\r\n]+)/m.exec(mime)[1]);
     return Response.json({ id: 'test-message' });
   };

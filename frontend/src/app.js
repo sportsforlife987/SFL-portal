@@ -495,8 +495,12 @@ function managerDashboard(data) {
       </form>`}
     </section>
     <section class="panel" ${managerPanel('accounts')}><h2>Agent accounts (${data.agents.length})</h2>
-    ${data.agents.length ? data.agents.map(user => '<p>' + esc(user.name) + ' · ' + esc(user.id) + ' · ' +
-      esc(user.city) + ' · ' + (user.acknowledgedAt ? 'Acknowledged ' + esc(stamp.format(user.acknowledgedAt)) : 'Acknowledgement pending') + '</p>').join('') : '<p>No agent accounts yet.</p>'}
+    ${data.agents.length ? data.agents.map(user => `<form class="row" data-api="remove-agent">
+      <input type="hidden" name="id" value="${esc(user.id)}">
+      <p><strong>${esc(user.name)}</strong> · ${esc(user.id)} · ${esc(user.city)}<br>
+      <small>${user.acknowledgedAt ? 'Acknowledged ' + esc(stamp.format(user.acknowledgedAt)) : 'Acknowledgement pending'}</small></p>
+      <button class="secondary" aria-label="Remove account for ${esc(user.id)}">Remove account</button>
+    </form>`).join('') : '<p>No agent accounts yet.</p>'}
     </section>
     <div ${managerPanel('reports')}>${report(data)}</div>`;
 }
@@ -522,7 +526,7 @@ function managerCorrections(data) {
 
 function report(data) {
   const manager = data.user.role !== 'agent';
-  const ids = new Map(data.agents.map(user => [user.id, user.name]));
+  const ids = new Map([...data.agents, ...(data.formerAgents ?? [])].map(user => [user.id, user.name]));
   const rows = data.rows;
   return `<section class="panel"><h2>${manager ? 'Attendance report' : 'Attendance history'}</h2>
     ${manager ? `<div class="row actions"><button class="secondary" data-period="day">Today</button>
@@ -639,7 +643,7 @@ async function exportReport(period) {
     if (!rowsByAgent.has(row.id)) rowsByAgent.set(row.id, []);
     rowsByAgent.get(row.id).push(row);
   }
-  for (const agent of data.agents) {
+  for (const agent of [...data.agents, ...(data.formerAgents ?? [])]) {
     const rows = rowsByAgent.get(agent.id) ?? [];
     const approvals = rows.flatMap(row => [
       ...(row.approvals ?? []),
@@ -712,6 +716,8 @@ document.addEventListener('submit', async event => {
   if (!form.dataset.api && form.id !== 'date-range') return;
   event.preventDefault();
   const data = Object.fromEntries(new FormData(form, event.submitter ?? undefined));
+  if (form.dataset.api === 'remove-agent' && !confirm('Remove ' + data.id +
+    '? They will be signed out and cannot sign in or register again with this email. Past attendance will remain in reports.')) return;
   const buttons = [...form.querySelectorAll('button[type="submit"], button:not([type])')];
   buttons.forEach(button => { button.disabled = true; });
   try {
@@ -743,6 +749,7 @@ document.addEventListener('submit', async event => {
       if (form.dataset.api === 'attendance') message('Attendance updated.');
       if (form.dataset.api === 'work-mode') message('Work location saved for today.');
       if (form.dataset.api === 'approve-agent') message('Account approved. The agent can now sign in.');
+      if (form.dataset.api === 'remove-agent') message('Account removed. Past attendance is still available in Reports.');
       if (form.dataset.api === 'emergency-logout') message('Emergency logout request sent to Roopesh.');
       if (form.dataset.api === 'decide-emergency-logout') message('Emergency logout request ' + data.decision + '.');
       if (form.dataset.api === 'request-correction') message('Correction request sent to Roopesh.');

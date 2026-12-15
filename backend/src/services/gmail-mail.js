@@ -30,6 +30,7 @@ export async function sendGmail(config, message, send) {
   const mime = [
     'From: ' + message.from,
     'To: ' + message.to,
+    ...(message.cc ? ['Cc: ' + message.cc] : []),
     'Subject: =?UTF-8?B?' + subject + '?=',
     'Date: ' + new Date(message.firstAttempt).toUTCString(),
     'Message-ID: <' + message.id + '@' + message.from.split('@')[1] + '>',

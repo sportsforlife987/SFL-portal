@@ -114,7 +114,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
   const token = /(?:^|;\s*)system1=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1];
   const state = await store.read();
   const session = token && state.sessions[token];
-  const user = session?.expires > now && state.users.find(item => item.id === session.id && !pendingApproval(item));
+  const user = session?.expires > now && state.users.find(item => item.id === session.id && !item.removedAt && !pendingApproval(item));
   if (post) requireInput(!req.headers.origin || new URL(req.headers.origin).host === req.headers.host,
     'Request origin is not permitted.', 403);
 
@@ -129,7 +129,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     const account = managerLogin && id === managerLogin ?
       state.users.find(item => item.id === 'manager' && item.role === 'manager') :
       state.users.find(item => item.id === id);
-    requireInput(account && typeof input.password === 'string' && input.password.length <= 256 &&
+    requireInput(account && !account.removedAt && typeof input.password === 'string' && input.password.length <= 256 &&
       matches(input.password, account), 'Check your work email or username and password.', 401);
     requireInput(!pendingApproval(account), 'Your account is awaiting admin approval.', 403);
     const next = randomBytes(32).toString('hex');
@@ -137,6 +137,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       for (const [id, entry] of Object.entries(data.sessions)) {
         if (entry.expires <= now || id === token) delete data.sessions[id];
       }
+      requireInput(data.users.some(item => item.id === account.id && !item.removedAt), 'Account unavailable.', 401);
       data.sessions[next] = { id: account.id, expires: now + 24 * hour };
     });
     res.setHeader('Set-Cookie', 'system1=' + next + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400' +
@@ -180,6 +181,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     return json(res, {
       user: safeUser(user), today, trial: state.trial, current: currentSummary, rows, officeSite,
       agents: agents.map(safeUser),
+      formerAgents: teamAccess ? state.users.filter(item => item.removedAt && rows.some(row => row.id === item.id)).map(safeUser) : [],
       liveAgents: user.role === 'manager' ? agents.map(({ id, name, city }) => {
         const record = state.records[key(id, today)] ?? newRecord(id, today);
         const { status, workMode, inactivityActive, loginLocation } = summarize(record, now);
@@ -293,6 +295,24 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     return json(res, {});
   }
   requireInput(user.role === 'manager', 'Manager access required.', 403);
+  if (route === '/api/remove-agent') {
+    await store.update(data => {
+      const agent = data.users.find(item => item.role === 'agent' && item.id === input.id && !pendingApproval(item));
+      requireInput(agent, 'Active agent not found.', 404);
+      agent.role = 'former-agent';
+      agent.removedAt = now;
+      agent.removedBy = user.id;
+      delete agent.hash;
+      delete agent.salt;
+      for (const [id, entry] of Object.entries(data.sessions)) {
+        if (entry.id === agent.id) delete data.sessions[id];
+      }
+      for (const [id, mail] of Object.entries(data.adminMail ?? {})) {
+        if (mail.to === agent.id && !mail.adminNotice) delete data.adminMail[id];
+      }
+    });
+    return json(res, {});
+  }
   if (route === '/api/decide-correction') {
     requireInput(validDay(input.day) && typeof input.id === 'string' && ['approved', 'declined'].includes(input.decision),
       'Choose Approve or Decline for a valid request.');

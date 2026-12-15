@@ -12,6 +12,8 @@ const agentAddress = email => emailAddress.test(email ?? '') && email.endsWith('
 
 export function mailConfig(env) {
   const to = env.ATTENDANCE_ADMIN_EMAIL?.trim();
+  const copy = env.ATTENDANCE_ADMIN_COPY?.trim();
+  const cc = emailAddress.test(copy ?? '') && copy.toLowerCase() !== to?.toLowerCase() ? copy : undefined;
   const from = env.ATTENDANCE_MAIL_FROM?.trim();
   const apiKey = env.RESEND_API_KEY?.trim();
   if (!emailAddress.test(to ?? '') || !emailAddress.test(from ?? '')) return null;
@@ -20,16 +22,17 @@ export function mailConfig(env) {
     const clientId = env.GMAIL_CLIENT_ID?.trim();
     const clientSecret = env.GMAIL_CLIENT_SECRET?.trim();
     const refreshToken = env.GMAIL_REFRESH_TOKEN?.trim();
-    return clientId && clientSecret && refreshToken ? { provider, to, from, clientId, clientSecret, refreshToken } : null;
+    return clientId && clientSecret && refreshToken ? { provider, to, cc, from, clientId, clientSecret, refreshToken } : null;
   }
   if (provider !== 'resend' || !apiKey) return null;
-  return { to, from, apiKey };
+  return { to, cc, from, apiKey };
 }
 
-function enqueue(data, config, user, time, subject, details, recipient = config.to) {
+function enqueue(data, config, user, time, subject, details, recipient) {
   const id = randomUUID();
   (data.adminMail ??= {})[id] = {
-    id, provider: config.provider ?? 'resend', from: config.from, to: recipient, nextAttempt: time, attempts: 0,
+    id, provider: config.provider ?? 'resend', from: config.from, to: recipient ?? config.to,
+    adminNotice: recipient == null, nextAttempt: time, attempts: 0,
     subject: 'SFL-portal · ' + subject,
     text: [
       ...(user ? ['Agent: ' + user.name + ' (' + user.id + ')', 'City: ' + user.city] : []),
@@ -183,8 +186,9 @@ export async function deliverAdminMail(store, config, send = fetch, now = Date.n
   if (!message) return;
 
   const { id, from, to, subject, text } = message;
+  const cc = message.adminNotice && to === config.to ? config.cc : undefined;
   try {
-    const response = config.provider === 'gmail' ? await sendGmail(config, message, send) :
+    const response = config.provider === 'gmail' ? await sendGmail(config, { ...message, cc }, send) :
       await send('https://api.resend.com/emails', {
       method: 'POST',
       redirect: 'error',
@@ -194,7 +198,7 @@ export async function deliverAdminMail(store, config, send = fetch, now = Date.n
         'Content-Type': 'application/json',
         'Idempotency-Key': id
       },
-      body: JSON.stringify({ from, to: [to], subject, text })
+      body: JSON.stringify({ from, to: [to], cc: cc ? [cc] : undefined, subject, text })
     });
     await response.body?.cancel();
     if (!response.ok) {

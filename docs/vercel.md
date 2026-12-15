@@ -24,6 +24,7 @@ Deploy or redeploy after saving the variables. The hosted database starts empty.
 After confirming that the portal works, enable Gmail by adding the following Production variables and redeploying.
 
 - `ATTENDANCE_MAIL_PROVIDER=gmail`
+- `ATTENDANCE_ADMIN_COPY` optionally copies all admin alerts and weekly reports to a second address. Employee-only notices are excluded.
 - `ATTENDANCE_ADMIN_EMAIL=roopesh.kumar@sportsforlife.in`
 - `ATTENDANCE_MAIL_FROM=sportsforlife987@gmail.com`
 - `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, and `GMAIL_REFRESH_TOKEN`
