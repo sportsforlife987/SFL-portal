@@ -4,6 +4,7 @@ import { at, dayOf, validDay } from '../utils/time.js';
 import { breakTypes, changeStatus, recordScreenTracking, summarize } from '../services/attendance.js';
 import { enqueueAgentNotification, enqueueRegistration, enqueueTimeAlerts, enqueueEmergencyLogout, enqueueShiftLogin, enqueueShiftLogout } from '../services/admin-mail.js';
 import { labelLocation, officeSite } from '../services/location-labels.js';
+import { notifyAdditionalDevice } from '../services/admin-mail.js';
 
 const hour = 3_600_000;
 const findings = ['Missed break update', 'Idle time while logged in', 'False or proxy entries'];
@@ -36,8 +37,8 @@ async function body(req) {
   requireInput(result && typeof result === 'object' && !Array.isArray(result), 'Invalid request body.');
   return result;
 }
-function json(res, value) {
-  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(value));
+function json(res, value, status = 200) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(value));
 }
 
 function normalizeUsername(value) {
@@ -138,7 +139,11 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
         if (entry.expires <= now || id === token) delete data.sessions[id];
       }
       requireInput(data.users.some(item => item.id === account.id && !item.removedAt), 'Account unavailable.', 401);
-      data.sessions[next] = { id: account.id, expires: now + 24 * hour };
+      const device = typeof input.device === 'string' && /^[a-f0-9-]{36}$/i.test(input.device) ? input.device : undefined;
+      const others = Object.values(data.sessions).filter(entry => entry.id === account.id);
+      if (adminMail && account.role === 'agent' && device && others.some(entry => entry.device !== device) &&
+          !others.some(entry => entry.device === device)) notifyAdditionalDevice(data, adminMail, account, now);
+      data.sessions[next] = { id: account.id, expires: now + 24 * hour, device };
     });
     res.setHeader('Set-Cookie', 'system1=' + next + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400' +
       (secureCookies ? '; Secure' : ''));
@@ -184,8 +189,10 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       formerAgents: teamAccess ? state.users.filter(item => item.removedAt && rows.some(row => row.id === item.id)).map(safeUser) : [],
       liveAgents: user.role === 'manager' ? agents.map(({ id, name, city }) => {
         const record = state.records[key(id, today)] ?? newRecord(id, today);
-        const { status, workMode, inactivityActive, loginLocation } = summarize(record, now);
+        const { status, workMode, inactivityActive, loginLocation, logoutLocation, flags } = summarize(record, now);
         return { id, name, city, status: inactivityActive ? 'Screen inactivity' : status, workMode,
+          timing: flags.filter(flag => ['Late login', 'Early logout'].includes(flag)),
+          lateReason: record.lateReason, end: record.end, logoutLocation: workMode === 'office' ? logoutLocation : undefined,
           start: record.start, loginLocation: workMode === 'office' ? loginLocation : undefined,
           officeNetwork: record.officeNetwork };
       }) : [],
@@ -231,25 +238,43 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       requireInput(record?.start != null && record.end == null, 'An active shift is required.', 409);
       recordScreenTracking(record, input.state, now, input.tabId);
       if (adminMail) enqueueTimeAlerts(data, adminMail, user, record, now);
-      const { inactivityActive, inactivitySeconds, productiveMinutes, breakMinutes, breakTimeCritical,
+      const { inactivityActive, inactivitySeconds, productiveMinutes, breakMinutes, breakTimeCritical, breakWarningDue,
         trackingGaps, untrackedSeconds } = summarize(record, now);
-      return { inactivityActive, inactivitySeconds, productiveMinutes, breakMinutes, breakTimeCritical,
+      return { inactivityActive, inactivitySeconds, productiveMinutes, breakMinutes, breakTimeCritical, breakWarningDue,
         trackingGaps, untrackedSeconds };
     }));
+  }
+  if (route === '/api/late-reason' && user.role === 'agent') {
+    const reason = typeof input.reason === 'string' && input.reason.trim();
+    requireInput(input.day === today && reason && reason.length <= 300, 'Enter a reason of up to 300 characters for today.');
+    await store.update(data => {
+      const row = data.records[key(user.id, today)];
+      requireInput(row?.start > at(today, '10:10') && !row.lateReason, 'No outstanding late login for today.', 409);
+      row.lateReason = reason;
+    });
+    return json(res, {});
   }
   if (route === '/api/attendance' && user.role === 'agent') {
     const locationField = input.action === 'login' ? 'loginLocation' :
       input.action === 'logout' ? 'logoutLocation' : null;
-    const location = locationField && shiftLocation(input.location);
-    await store.update(data => {
+    const unavailable = input.action === 'logout' && input.locationUnavailable === true &&
+      state.records[key(user.id, today)]?.workMode === 'office';
+    const location = locationField && !unavailable ? shiftLocation(input.location) : undefined;
+    const result = await store.update(data => {
       const id = key(user.id, today);
       const record = data.records[id] ??= newRecord(user.id, today);
       requireInput(input.action !== 'login' || record.workMode, 'Choose where you’re working today before logging in for your shift.', 409);
       if (input.action === 'login' && record.workMode === 'office') {
         requireInput(officeSite, 'The office location is unavailable. Contact your admin.', 503);
-        requireInput(labelLocation(location, 'office').withinOfficeRadius,
-          'You’re outside the ' + officeSite.radiusMetres + ' m radius of ' + officeSite.name +
-          '. Move closer to the office and try logging in again.', 403);
+        if (!labelLocation(location, 'office').withinOfficeRadius) {
+          const error = 'You’re outside the ' + officeSite.radiusMetres + ' m radius of ' + officeSite.name +
+            '. Check your location and try logging in again.';
+          if (adminMail && !record.locationAlertAt && !record.start) {
+            record.locationAlertAt = now;
+            enqueueAgentNotification(data, adminMail, user.id, now, 'Office login location check failed', [error]);
+          }
+          return { error };
+        }
       }
       try { changeStatus(record, input.action, input.type, now); }
       catch (error) { requireInput(false, error.message, 409); }
@@ -260,8 +285,15 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       if (input.action === 'login' && adminMail) enqueueShiftLogin(data, adminMail, user, record);
       if (input.action === 'logout' && adminMail) enqueueShiftLogout(data, adminMail, user, record);
       if (adminMail) enqueueTimeAlerts(data, adminMail, user, record, now);
+      if (input.action === 'logout' && record.workMode === 'office' &&
+          !labelLocation(location, 'office')?.withinOfficeRadius) {
+        const warning = 'Logout saved. Your location could not be verified within the office radius. Your manager can review it.';
+        enqueueAgentNotification(data, adminMail, user.id, now, 'Office logout location check failed', [warning]);
+        return { warning };
+      }
+      return {};
     });
-    return json(res, {});
+    return json(res, result, result.error ? 403 : 200);
   }
   if (route === '/api/emergency-logout' && user.role === 'agent') {
     const reason = typeof input.reason === 'string' && input.reason.trim();

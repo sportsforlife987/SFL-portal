@@ -20,7 +20,8 @@ test('portal workflow from registration through shift, tracking, approval, corre
   ));
   const server = createServer(async (req, res) => {
     try {
-      await api(req, res, new URL(req.url, 'http://localhost'), store, undefined, undefined, { managerEmail });
+      await api(req, res, new URL(req.url, 'http://localhost'), store,
+        { provider: 'gmail', to: 'admin@example.com', from: 'portal@example.com' }, undefined, { managerEmail });
     } catch (error) {
       res.writeHead(error.status ?? 500).end(error.message);
     }
@@ -55,9 +56,10 @@ test('portal workflow from registration through shift, tracking, approval, corre
   await call('attendance', { action: 'login', location: agentLocation }, cookie);
   const live = (await call('dashboard?from=2026-11-01&to=2026-11-30', undefined, manager)).data;
   assert.deepEqual(live.liveAgents, [
-    { id: agent, name: 'Fixture agent', city: 'Mumbai', status: 'Working', workMode: 'home', start: now }
+    { id: agent, name: 'Fixture agent', city: 'Mumbai', status: 'Working', workMode: 'home', start: now, timing: [] }
   ]);
   assert.deepEqual((await call('dashboard', undefined, cookie)).data.liveAgents, []);
+  await call('late-reason', { day, reason: 'On time' }, cookie, 409);
 
   now = at(day, '11:00');
   await call('attendance', { action: 'break-start', type: 'beforeLunch' }, cookie);
@@ -123,6 +125,12 @@ test('portal workflow from registration through shift, tracking, approval, corre
     action: 'login', location: session === cookies[0] ? point : agentLocation
   }, session)));
   const afterCheckIn = (await call('dashboard', undefined, manager)).data.liveAgents;
+  assert.ok(afterCheckIn.find(row => row.id === agents[0].id).timing.includes('Late login'));
+  await call('late-reason', { day, reason: '   ' }, cookies[0], 400);
+  await call('late-reason', { day, reason: 'Train delay' }, cookies[0]);
+  await call('late-reason', { day, reason: 'Duplicate' }, cookies[0], 409);
+  assert.equal((await call('dashboard', undefined, manager)).data.liveAgents
+    .find(row => row.id === agents[0].id).lateReason, 'Train delay');
   assert.equal(officeSite.name, 'Rustomjee Central Park');
   assert.equal(officeSite.radiusMetres, 100);
   assert.deepEqual(afterCheckIn.find(entry => entry.id === agents[0].id).loginLocation,
@@ -134,6 +142,18 @@ test('portal workflow from registration through shift, tracking, approval, corre
   const afterBreak = (await call('dashboard', undefined, manager)).data.liveAgents;
   const onBreakIds = afterBreak.filter(entry => entry.status === 'On break').map(entry => entry.id);
   assert.deepEqual(onBreakIds.sort(), agents.map(({ id }) => id).sort());
+  await call('attendance', { action: 'break-end' }, cookies[0]);
+  const logout = await call('attendance', { action: 'logout', location: agentLocation }, cookies[0]);
+  assert.match(logout.data.warning, /could not be verified/);
+  const ended = (await call('dashboard', undefined, manager)).data.liveAgents.find(row => row.id === agents[0].id);
+  assert.equal(ended.logoutLocation.withinOfficeRadius, false);
+  assert.ok(ended.timing.includes('Early logout'));
+  assert.ok(Object.values(store.read().adminMail).some(mail => mail.to === agents[0].id && mail.subject.includes('logout location')));
+  const device = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  for (let n = 0; n < 2; n++) await call('sign-in', { id: agents[0].id, password, device });
+  const notices = Object.values(store.read().adminMail);
+  assert.equal(notices.filter(mail => mail.subject.includes('Multiple active sign-ins')).length, 1);
+  assert.equal(notices.filter(mail => mail.subject.includes('New browser or device')).length, 1);
   const target = { id: agents[0].id };
   await call('remove-agent', target, management, 403);
   await call('remove-agent', target, cookies[0], 403);

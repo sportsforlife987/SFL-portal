@@ -41,6 +41,14 @@ The default server address is local to this computer. A shared deployment needs 
 
 ## Send attendance emails from Google Workspace
 
+Office check-in requires a point within 100 m of Rustomjee Central Park. Office checkout checks the same radius. A failed check is shown to the agent and flagged for manager review. If location access fails, the employee can confirm an unverified office checkout. Home shifts retain their existing location rules.
+
+Agents can submit one same-day explanation after a late login. Managers see the explanation and timing flags in Overview and Reports. An explanation does not approve an exception.
+
+The portal uses a random browser profile ID to warn the agent and admins about another sign-in while a session is active. Separate browsers, private windows and cleared storage can look like different devices. This does not identify physical hardware.
+
+Agents receive a warning after 45 cumulative break minutes and an open-shift reminder from 7:15 PM IST. The following day, unresolved missed logouts notify the agent and admins. Delivery depends on attendance updates and scheduled queue runs.
+
 With either mail provider enabled, SFL-portal queues a weekly attendance summary for the configured admin every Sunday at 9:00 AM IST. It covers the previous seven completed days, Sunday through Saturday. The email lists each approved agent’s completed shifts, productive time from those shifts, missed attendance, incomplete shifts, late logins, and approved leave. If the server is offline at the scheduled time, it queues the latest due summary when it starts again. It does not replay older missed weeks.
 
 Use the dedicated Sports For Life Google Workspace mailbox as the sender. Roopesh receives admin alerts at his Outlook address. Approved agents with `@sportsforlife.in` accounts receive registration approvals and decisions on emergency logout and attendance correction requests. Emails about decisions omit the request reason. Gmail delivery uses OAuth with only the `https://www.googleapis.com/auth/gmail.send` scope.

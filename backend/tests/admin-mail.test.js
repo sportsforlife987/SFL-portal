@@ -275,6 +275,37 @@ test('cumulative breaks alert once, immediately after the 60 minute threshold', 
   assert.ok(summarize(state.records.example, threshold + 10_000).breakLimitExceeded);
 });
 
+test('45-minute warning, open shift reminder and missed logout are sent once to the intended recipients', async () => {
+  const store = openStore(':memory:');
+  const user = { ...agent, id: 'test@sportsforlife.in' };
+  const gmail = { ...config, provider: 'gmail' };
+  store.update(data => {
+    data.users.push(user);
+    data.records.shift = { id: user.id, day, start: at(day, '10:00'), breaks: [
+      { type: 'beforeLunch', start: at(day, '11:00'), end: at(day, '11:10') },
+      { type: 'lunch', start: at(day, '13:00') }
+    ] };
+  });
+  const check = async now => {
+    await checkActiveShifts(store, gmail, now);
+    await checkActiveShifts(store, gmail, now);
+    return Object.values(store.read().adminMail ?? {});
+  };
+  assert.equal((await check(at(day, '13:35'))).length, 0);
+  const warning = await check(at(day, '13:35') + 1);
+  assert.equal(warning.length, 1);
+  assert.equal(warning[0].to, user.id);
+  assert.match(warning[0].subject, /45 minutes/);
+  store.update(data => { data.records.shift.breaks[1].end = at(day, '13:36'); });
+  assert.equal((await check(at(day, '19:14'))).length, 1);
+  const reminders = await check(at(day, '19:15'));
+  assert.equal(reminders.length, 2);
+  assert.equal(reminders[1].to, user.id);
+  const missed = await check(at('2026-12-12', '00:01'));
+  assert.deepEqual(missed.slice(2).map(mail => mail.to), [gmail.to, user.id]);
+  assert.ok(missed.slice(2).every(mail => mail.subject.includes('Missed shift logout')));
+});
+
 test('admin delivery requires a sender, a single recipient and an API key', () => {
   assert.equal(mailConfig({}), null);
   assert.equal(mailConfig({

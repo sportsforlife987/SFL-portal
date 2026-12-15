@@ -95,6 +95,14 @@ export function enqueueRegistration(data, config, user) {
   ]);
 }
 
+export function notifyAdditionalDevice(data, config, user, now) {
+  const details = ['Another browser or device signed in while an existing session was active.',
+    'Sign-in time: ' + dateTime.format(now) + ' IST',
+    'If this was unexpected, contact the portal administrator.'];
+  enqueue(data, config, user, now, 'Multiple active sign-ins', details);
+  enqueueAgentNotification(data, config, user.id, now, 'New browser or device sign-in', details);
+}
+
 export function enqueueShiftLogin(data, config, user, record) {
   const late = record.start > at(record.day, '10:10');
   enqueue(data, config, user, record.start, late ? 'Late shift login' : 'Shift login', [
@@ -105,7 +113,10 @@ export function enqueueShiftLogin(data, config, user, record) {
 
 export function enqueueShiftLogout(data, config, user, record) {
   enqueue(data, config, user, record.end, 'Shift logout', [
-    'Shift logout: ' + dateTime.format(record.end) + ' IST'
+    'Shift logout: ' + dateTime.format(record.end) + ' IST',
+    ...(summarize(record, record.end).flags.includes('Early logout') ? ['Status: Early logout'] : []),
+    ...(record.workMode === 'office' ? ['Office location: ' +
+      (summarize(record, record.end).logoutLocation?.withinOfficeRadius ? 'Within radius' : 'Unverified — review required')] : [])
   ]);
 }
 
@@ -138,7 +149,27 @@ function pendingIdleAlerts(record, now) {
   return [30, 60].filter(minutes => elapsed > minutes * 60_000 && !record.idleAlerts?.[minutes]);
 }
 
+function breakWarningDue(record, now) {
+  return !record.breakWarningAt && totalBreakMs(record, now) > 45 * 60_000;
+}
+
+function reminderDue(record, now) {
+  return !record.logoutReminderAt && record.end == null && now >= at(record.day, '19:15');
+}
+
 export function enqueueTimeAlerts(data, config, user, record, now) {
+  if (breakWarningDue(record, now)) {
+    record.breakWarningAt = now;
+    enqueueAgentNotification(data, config, user.id, now, 'Break time exceeded 45 minutes', [
+      'Your combined breaks on ' + record.day + ' have exceeded 45 minutes. The daily allowance is 60 minutes.'
+    ]);
+  }
+  if (reminderDue(record, now)) {
+    record.logoutReminderAt = now;
+    enqueueAgentNotification(data, config, user.id, now, 'Your shift is still open', [
+      'Your shift on ' + record.day + ' is still open. If you have finished work, log out of your shift before midnight IST.'
+    ]);
+  }
   enqueueBreakLimitAlert(data, config, user, record, now);
   for (const minutes of pendingIdleAlerts(record, now)) {
     (record.idleAlerts ??= {})[minutes] = now;
@@ -153,13 +184,22 @@ export function enqueueTimeAlerts(data, config, user, record, now) {
 
 export async function checkActiveShifts(store, config, now = Date.now()) {
   const today = dayOf(now);
-  const needsAlert = record => record.day === today && record.end == null &&
-    record.start != null && (exceededBreakLimit(record, now) || pendingIdleAlerts(record, now).length > 0);
+  const yesterday = dayOf(now - 86_400_000);
+  const needsAlert = record => record.end == null && record.start != null &&
+    ((record.day === yesterday && !record.missedLogoutAlertAt && !record.approvals?.includes('Missed logout')) ||
+    (record.day === today && (breakWarningDue(record, now) || reminderDue(record, now) ||
+      exceededBreakLimit(record, now) || pendingIdleAlerts(record, now).length > 0)));
   if (!Object.values((await store.read()).records).some(needsAlert)) return;
   await store.update(data => {
     for (const record of Object.values(data.records).filter(needsAlert)) {
       const agent = data.users.find(user => user.id === record.id && user.role === 'agent');
-      if (agent) enqueueTimeAlerts(data, config, agent, record, now);
+      if (!agent) continue;
+      if (record.day === yesterday) {
+        record.missedLogoutAlertAt = now;
+        const details = ['No shift logout was recorded for ' + record.day + '. Please review the attendance record.'];
+        enqueue(data, config, agent, now, 'Missed shift logout', details);
+        enqueueAgentNotification(data, config, agent.id, now, 'Missed shift logout', details);
+      } else enqueueTimeAlerts(data, config, agent, record, now);
     }
   });
 }

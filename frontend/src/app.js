@@ -212,7 +212,8 @@ function shiftActivity(current) {
     events.push({ at: item.start, label: name + ' started' });
     if (item.end != null) events.push({ at: item.end, label: name + ' ended' });
   }
-  if (current.end != null) events.push({ at: current.end, label: 'Shift logout' });
+  if (current.end != null) events.push({ at: current.end, label: 'Shift logout',
+    alert: current.flags.includes('Early logout') ? 'Early logout' : '' });
   return `<section class="shift-activity" aria-labelledby="shift-activity-title">
     <h3 id="shift-activity-title">Shift activity</h3>
     ${events.length ? `<ol>${events.sort((left, right) => left.at - right.at).map(event => `<li>
@@ -288,7 +289,7 @@ function agentDashboard(data) {
         ${current.productiveMinutes == null ? '' : `<progress id="productive-progress" aria-label="Productive time toward eight hours" max="480" value="${Math.min(480, current.productiveMinutes)}"></progress>`}</div>
         <div class="stat break-stat" id="break-stat" data-critical="${current.breakTimeCritical === true}">
           <small>Break time</small><strong id="break-time">${duration(current.breakMinutes)}</strong>
-          <small id="break-time-note">${current.breakTimeCritical ? 'Over 1h 5m' : 'of 60 min'}</small>
+          <small id="break-time-note" role="status">${breakNote(current)}</small>
         </div>
         <div class="stat"><small>Screen inactivity</small>
           <strong id="screen-inactivity-time">${inactivityTime(current.inactivitySeconds)}</strong>
@@ -311,8 +312,14 @@ function agentDashboard(data) {
         ${breakAction ? '<div class="row actions">' + breakAction + '</div>' : ''}
       </div>
       ${shiftActivity(current)}
-      <p class="subtle shift-note">Shift login and logout require location access. Log out at 7:00 PM or later after completing 8 productive hours.</p>
+      <p class="subtle shift-note">Allow location access at login and logout. Office logouts outside the radius or without a location are flagged for review. Log out at 7:00 PM or later after completing 8 productive hours.</p>
     </section>
+    ${current.flags.includes('Late login') ? `<section class="panel"><h2>Late login · ${time(current.start)}</h2>
+      ${current.lateReason ? '<p>' + esc(current.lateReason) + '</p>' :
+        `<form class="stack" data-api="late-reason"><input type="hidden" name="day" value="${esc(today)}">
+        <label>Why did you start after 10:10 AM? Your manager can see this explanation.
+        <textarea name="reason" maxlength="300" required></textarea></label><div><button>Submit reason</button></div></form>`}
+    </section>` : ''}
     <details class="panel" id="agent-corrections"><summary>Attendance correction</summary>
       <div id="correction-status">${correctionStatus(data.correctionRequests)}</div>
       ${!current.correctedAt && current.disposition !== 'leave' && current.correctionRequest?.status !== 'pending' ? `
@@ -380,14 +387,20 @@ function liveAttendance(agents, officeSite) {
       ${summary.map(([status, label]) => `<div><dt><span class="board-dot" data-status="${status}"></span>${label}</dt>
         <dd>${counts.get(status) ?? 0}</dd></div>`).join('')}
     </dl><div class="table-wrap board-table" role="region" aria-labelledby="live-attendance-title" tabindex="0">
-      <table><thead><tr><th scope="col">Agent</th><th scope="col">Status</th><th scope="col">Work location</th><th scope="col">Login location</th></tr></thead>
+      <table><thead><tr><th scope="col">Agent</th><th scope="col">Status</th><th scope="col">Work location</th><th scope="col">Login location</th><th scope="col">Logout location</th></tr></thead>
       <tbody>${sorted.map(agent => `<tr>
         <th scope="row"><span class="board-agent-name">${esc(agent.name)}</span>
           <small>${esc(agent.city)} · ${esc(agent.id)}</small></th>
-        <td><span class="presence-status" data-status="${esc(agent.status)}">${esc(statuses[agent.status] ?? agent.status)}</span></td>
+        <td><span class="presence-status" data-status="${esc(agent.status)}">${esc(statuses[agent.status] ?? agent.status)}</span>
+          ${(agent.timing ?? []).map(flag => '<br><span class="attendance-alert">' + esc(flag) + '</span>').join('')}
+          ${agent.timing?.includes('Late login') ? '<br><small>' + esc(agent.lateReason || 'Reason pending') + '</small>' : ''}</td>
         <td>${workModeLabel(agent.workMode)}${officeNetworkLabel(agent.officeNetwork)}</td>
         <td>${agent.workMode === 'home' && agent.start != null ? 'Home' :
           locationLabel(agent.loginLocation, agent.start, agent.workMode, officeSite)}</td>
+        <td>${agent.workMode === 'home' && agent.end != null ? 'Home' :
+          locationLabel(agent.logoutLocation, agent.end, agent.workMode, officeSite)}
+          ${agent.workMode === 'office' && agent.end != null && !agent.logoutLocation?.withinOfficeRadius ?
+            '<br><span class="attendance-alert">Review location</span>' : ''}</td>
       </tr>`).join('')}</tbody></table>
     </div>` : '<p class="subtle">Approved agents will appear here.</p>'}`;
 }
@@ -548,9 +561,10 @@ function report(data) {
       const reviewFlags = lateForShift ? row.flags.filter(flag => flag !== 'Late login') : row.flags;
       return `<tr><td>${row.day}</td>${manager ? '<td>' + esc(ids.get(row.id) ?? row.id) + '</td>' : ''}
       <td>${esc(row.status)}</td><td>${workModeLabel(row.workMode)}</td>
-      <td>${time(row.start)}${lateForShift ? '<br><span class="attendance-alert">Late for shift</span>' : ''}</td>
+      <td>${time(row.start)}${lateForShift ? '<br><span class="attendance-alert">Late for shift</span>' : ''}
+        ${row.lateReason ? '<br><small>' + esc(row.lateReason) + '</small>' : ''}</td>
       <td>${locationLabel(row.loginLocation, row.start, row.workMode, data.officeSite)}${officeNetworkLabel(row.officeNetwork)}</td>
-      <td>${time(row.end)}</td><td>${locationLabel(row.logoutLocation, row.end, row.workMode, data.officeSite)}</td>
+      <td>${time(row.end)}${row.flags.includes('Early logout') ? '<br><span class="attendance-alert">Early logout</span>' : ''}</td><td>${locationLabel(row.logoutLocation, row.end, row.workMode, data.officeSite)}</td>
       <td>${row.disposition === 'leave' ? 'Excluded' : duration(row.productiveMinutes)}</td>
       <td>${row.breaks.length} · ${duration(row.breakMinutes)}${data.user.role === 'manager' && row.breakLimitExceeded ?
         '<br><span class="attendance-alert">Break limit exceeded</span>' : ''}${row.breaks.length ? `<details><summary>Times</summary>
@@ -725,9 +739,20 @@ document.addEventListener('submit', async event => {
       if (data.from > data.to) throw new Error('The start date must be on or before the end date.');
       range = data;
     } else {
+      if (form.dataset.api === 'sign-in') {
+        try {
+          localStorage.portalDevice ||= crypto.randomUUID();
+          data.device = localStorage.portalDevice;
+        } catch { /* Browser storage may be disabled. */ }
+      }
       if (form.dataset.api === 'attendance' && ['login', 'logout'].includes(data.action)) {
         message('Getting your location…');
-        data.location = await captureLocation();
+        try { data.location = await captureLocation(); }
+        catch (error) {
+          if (data.action !== 'logout' || view.current.workMode !== 'office' ||
+              !confirm(error.message + ' Log out with an unverified location for manager review?')) throw error;
+          data.locationUnavailable = true;
+        }
       }
       if (data.action === 'correct' || form.dataset.api === 'request-correction') {
         if (data.reportedAt) data.reportedAt += ':00+05:30';
@@ -746,7 +771,8 @@ document.addEventListener('submit', async event => {
         range = {};
         managerTab = 'overview';
       }
-      if (form.dataset.api === 'attendance') message('Attendance updated.');
+      if (form.dataset.api === 'attendance') message(result.warning || 'Attendance updated.');
+      if (form.dataset.api === 'late-reason') message('Your late login reason was saved.');
       if (form.dataset.api === 'work-mode') message('Work location saved for today.');
       if (form.dataset.api === 'approve-agent') message('Account approved. The agent can now sign in.');
       if (form.dataset.api === 'remove-agent') message('Account removed. Past attendance is still available in Reports.');
@@ -828,13 +854,18 @@ function inactivityStatus(current) {
   return 'IdleDetector' in window ? 'Browser permission required' : 'Use a browser that supports idle detection';
 }
 
+function breakNote(current) {
+  if (current.breakTimeCritical || current.breakMinutes > 60) return 'Over the 60 min limit';
+  return current.breakWarningDue || current.breakMinutes > 45 ? 'Over 45 min · 60 min daily limit' : 'of 60 min';
+}
+
 function updateShiftTimers(current) {
   const productive = document.querySelector('#productive');
   if (!productive) return;
   productive.textContent = duration(current.productiveMinutes);
   document.querySelector('#break-time').textContent = duration(current.breakMinutes);
   document.querySelector('#break-stat').dataset.critical = String(current.breakTimeCritical);
-  document.querySelector('#break-time-note').textContent = current.breakTimeCritical ? 'Over 1h 5m' : 'of 60 min';
+  document.querySelector('#break-time-note').textContent = breakNote(current);
   document.querySelector('#screen-inactivity-time').textContent = inactivityTime(current.inactivitySeconds);
   document.querySelector('#screen-inactivity-status').textContent = inactivityStatus(current);
   const gaps = document.querySelector('#tracking-gaps');
