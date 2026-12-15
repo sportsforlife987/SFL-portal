@@ -41,6 +41,12 @@ The default server address is local to this computer. A shared deployment needs 
 
 ## Send attendance emails from Google Workspace
 
+### Portal activity review
+
+During a working shift, the focused portal tab checks for repeated keydown signals, regularly spaced clicks and rhythmic pointer reversals. It excludes editable fields. Browser-level idle detection is independent and may still classify repeated input as active. The portal does not inspect other apps, record key identities or capture screenshots. It reports a category and random episode ID, with no raw input history.
+
+After 15 minutes of sustained signals, the server adds a review and queues one alert for the configured admin and copy recipient. A break, changed episode or gap over 40 seconds restarts timing. This is a prompt for human review, not a determination of misconduct. Hours, idle time and attendance penalties are unchanged. Employees can submit a one-time explanation in Activity review or for previous days in Attendance history. Only the employee and manager can see that explanation.
+
 Office check-in requires a point within 100 m of Rustomjee Central Park. Office checkout checks the same radius. A failed check is shown to the agent and flagged for manager review. If location access fails, the employee can confirm an unverified office checkout. Home shifts retain their existing location rules.
 
 Agents can submit one same-day explanation after a late login. Managers see the explanation and timing flags in Overview and Reports. An explanation does not approve an exception.

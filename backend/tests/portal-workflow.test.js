@@ -60,9 +60,38 @@ test('portal workflow from registration through shift, tracking, approval, corre
   ]);
   assert.deepEqual((await call('dashboard', undefined, cookie)).data.liveAgents, []);
   await call('late-reason', { day, reason: 'On time' }, cookie, 409);
+  const pulse = { day, kind: 'held', id: '98765432-1234-1234-1234-123456789abc' };
+  const alerts = () => Object.values(store.read().adminMail).filter(mail => mail.subject.includes('Portal activity'));
+  await call('activity-pattern', { ...pulse, kind: 'unknown' }, cookie, 400);
+  await call('activity-pattern', pulse, cookie);
+  now += 60_000;
+  const started = now;
+  for (let i = 0; i < 30; i++) {
+    await call('activity-pattern', { ...pulse, start: 0, key: 'ignored' }, cookie);
+    now += 30_000;
+  }
+  assert.equal(alerts().length, 0);
+  const before = (await call('dashboard', undefined, cookie)).data.current;
+  await call('activity-pattern', pulse, cookie);
+  await call('activity-pattern', pulse, cookie);
+  assert.equal(alerts().length, 1);
+  assert.equal(alerts()[0].adminNotice, true);
+  const after = (await call('dashboard', undefined, cookie)).data.current;
+  assert.equal(after.productiveMinutes, before.productiveMinutes);
+  assert.equal(after.inactivitySeconds, before.inactivitySeconds);
+  assert.deepEqual(after.flags, before.flags);
+  assert.deepEqual(after.activityReviews, [{ kind: 'held', start: started, flaggedAt: now }]);
+  assert.equal(after.patternSession, undefined);
+  const explanation = { day, flaggedAt: now, reason: 'Accessibility device in use' };
+  await call('explain-activity', explanation, manager, 404);
+  await call('explain-activity', explanation, cookie);
+  await call('explain-activity', explanation, cookie, 409);
+  assert.equal((await call('dashboard', undefined, manager)).data.liveAgents[0].activityReviews[0].explanation, explanation.reason);
+  assert.equal((await call('dashboard', undefined, management)).data.rows[0].activityReviews, undefined);
 
   now = at(day, '11:00');
   await call('attendance', { action: 'break-start', type: 'beforeLunch' }, cookie);
+  await call('activity-pattern', pulse, cookie, 409);
   assert.equal((await call('dashboard', undefined, manager)).data.liveAgents[0].status, 'On break');
   now = at(day, '11:10');
   await call('attendance', { action: 'break-end' }, cookie);
@@ -112,6 +141,7 @@ test('portal workflow from registration through shift, tracking, approval, corre
   await Promise.all(agents.map(({ id }) => call('approve-agent', { id }, manager)));
   const signIns = await Promise.all(agents.map(({ id }) => signIn(id)));
   const cookies = signIns.map(session => session.cookie);
+  await call('explain-activity', explanation, cookies[0], 409);
   assert.ok(cookies.every(Boolean));
   assert.equal(new Set(cookies).size, agents.length);
 

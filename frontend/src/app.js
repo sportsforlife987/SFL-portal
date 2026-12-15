@@ -1,3 +1,5 @@
+import { monitorPatterns } from './activity-patterns.js';
+
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
 const account = document.querySelector('#account');
@@ -79,6 +81,14 @@ let idleUpdatePending = false;
 const trackingTabId = globalThis.crypto?.randomUUID?.();
 
 const screenTrackingState = () => idleDetector?.screenState === 'locked' ? 'locked' : idleDetector?.userState;
+const resetPatterns = monitorPatterns(
+  () => view?.user.role === 'agent' && view.current.status === 'Working' &&
+    !['idle', 'locked'].includes(screenTrackingState()) && !!globalThis.crypto?.randomUUID,
+  async episode => {
+    const result = await request('activity-pattern', { day: view.today, ...episode });
+    if (result.flagged) message('Repeated input detected. You can add context under Activity review. Your hours are unchanged.');
+  }
+);
 
 async function syncScreenInactivity() {
   const current = view?.user.role === 'agent' && view.current;
@@ -142,6 +152,7 @@ function message(text) {
   noticeTimer = setTimeout(() => { notice.textContent = ''; }, 7000);
 }
 function signIn(username = '', instruction = 'Use your individual attendance account.') {
+  resetPatterns();
   idleController?.abort();
   idleController = idleDetector = undefined;
   view = undefined;
@@ -222,6 +233,20 @@ function shiftActivity(current) {
       ${event.alert ? '<span class="attendance-alert">' + esc(event.alert) + '</span>' : ''}
     </li>`).join('')}</ol>` : '<p class="subtle">Your shift activity will appear after you log in for your shift.</p>'}
   </section>`;
+}
+
+function reviewDetails(row, employee = false) {
+  const labels = { held: 'Held key', click: 'Repeated clicks', motion: 'Repeated pointer movements' };
+  return (row.activityReviews ?? []).map(item => `<div class="pattern-review">
+    <span class="attendance-alert">Needs review</span>
+    <p>${esc(labels[item.kind])} · ${time(item.start)}–${time(item.flaggedAt)} IST</p>
+    ${item.explanation ? '<p><strong>Employee explanation</strong><br>' + esc(item.explanation) + '</p>' :
+      employee ? `<form class="stack" data-api="explain-activity">
+        <input type="hidden" name="day" value="${esc(row.day)}">
+        <input type="hidden" name="flaggedAt" value="${item.flaggedAt}">
+        <label>Add context for your manager<textarea name="reason" maxlength="500" required></textarea></label>
+        <div><button>Submit explanation</button></div></form>` : '<small>Awaiting explanation</small>'}
+  </div>`).join('');
 }
 
 function agentDashboard(data) {
@@ -320,6 +345,10 @@ function agentDashboard(data) {
         <label>Why did you start after 10:10 AM? Your manager can see this explanation.
         <textarea name="reason" maxlength="300" required></textarea></label><div><button>Submit reason</button></div></form>`}
     </section>` : ''}
+    <section class="panel"><h2>Activity review</h2>
+      <p class="subtle">While you work in this tab, 15 minutes of held keys or repetitive pointer activity can alert the admins. This does not reduce your hours. The detector ignores text fields and never records keys, typed content or screenshots.</p>
+      <div id="pattern-reviews" aria-live="polite">${reviewDetails(current, true)}</div>
+    </section>
     <details class="panel" id="agent-corrections"><summary>Attendance correction</summary>
       <div id="correction-status">${correctionStatus(data.correctionRequests)}</div>
       ${!current.correctedAt && current.disposition !== 'leave' && current.correctionRequest?.status !== 'pending' ? `
@@ -393,7 +422,8 @@ function liveAttendance(agents, officeSite) {
           <small>${esc(agent.city)} · ${esc(agent.id)}</small></th>
         <td><span class="presence-status" data-status="${esc(agent.status)}">${esc(statuses[agent.status] ?? agent.status)}</span>
           ${(agent.timing ?? []).map(flag => '<br><span class="attendance-alert">' + esc(flag) + '</span>').join('')}
-          ${agent.timing?.includes('Late login') ? '<br><small>' + esc(agent.lateReason || 'Reason pending') + '</small>' : ''}</td>
+          ${agent.timing?.includes('Late login') ? '<br><small>' + esc(agent.lateReason || 'Reason pending') + '</small>' : ''}
+          ${reviewDetails(agent)}</td>
         <td>${workModeLabel(agent.workMode)}${officeNetworkLabel(agent.officeNetwork)}</td>
         <td>${agent.workMode === 'home' && agent.start != null ? 'Home' :
           locationLabel(agent.loginLocation, agent.start, agent.workMode, officeSite)}</td>
@@ -573,6 +603,7 @@ function report(data) {
         ${row.trackingGaps?.length ? `<details><summary>${trackingGapSummary(row)}</summary>
           <ul>${trackingGapItems(row)}</ul></details>` : ''}</td>
       <td>${reviewFlags.length ? esc(reviewFlags.join(', ')) : '—'}
+      ${reviewDetails(row, !manager && row.day !== data.today)}
       ${row.emergencyLogoutStatus ? '<br><small>Emergency logout · ' + esc(row.emergencyLogoutStatus) + '</small>' : ''}
       ${row.trial ? '<br><small>Trial / pre-live</small>' : row.step ? '<br><small>' + steps[Math.min(row.step, 4) - 1] + '</small>' : ''}
       ${row.reviews?.length ? '<details><summary>Review notes</summary>' + row.reviews.map(review =>
@@ -583,6 +614,7 @@ function report(data) {
 }
 
 async function load() {
+  resetPatterns();
   try {
     view = await request('dashboard?' + new URLSearchParams(range));
     account.innerHTML = '<form data-api="sign-out"><button class="secondary">Sign out of portal</button></form>';
@@ -730,6 +762,7 @@ document.addEventListener('submit', async event => {
   if (!form.dataset.api && form.id !== 'date-range') return;
   event.preventDefault();
   const data = Object.fromEntries(new FormData(form, event.submitter ?? undefined));
+  if (form.dataset.api === 'explain-activity') data.flaggedAt = Number(data.flaggedAt);
   if (form.dataset.api === 'remove-agent' && !confirm('Remove ' + data.id +
     '? They will be signed out and cannot sign in or register again with this email. Past attendance will remain in reports.')) return;
   const buttons = [...form.querySelectorAll('button[type="submit"], button:not([type])')];
@@ -773,6 +806,7 @@ document.addEventListener('submit', async event => {
       }
       if (form.dataset.api === 'attendance') message(result.warning || 'Attendance updated.');
       if (form.dataset.api === 'late-reason') message('Your late login reason was saved.');
+      if (form.dataset.api === 'explain-activity') message('Explanation saved for your manager.');
       if (form.dataset.api === 'work-mode') message('Work location saved for today.');
       if (form.dataset.api === 'approve-agent') message('Account approved. The agent can now sign in.');
       if (form.dataset.api === 'remove-agent') message('Account removed. Past attendance is still available in Reports.');
@@ -838,6 +872,13 @@ async function refreshDashboard() {
       data.current.emergencyLogout?.status !== view.current.emergencyLogout?.status ||
       data.current.correctionRequest?.status !== view.current.correctionRequest?.status ||
       data.current.workMode !== view.current.workMode) return await load();
+    const reviews = document.querySelector('#pattern-reviews');
+    if (reviews && JSON.stringify(data.current.activityReviews) !== JSON.stringify(view.current.activityReviews)) {
+      const drafts = new Map([...reviews.querySelectorAll('form')].map(form =>
+        [form.elements.flaggedAt.value, form.elements.reason.value]));
+      reviews.innerHTML = reviewDetails(data.current, true);
+      for (const form of reviews.querySelectorAll('form')) form.elements.reason.value = drafts.get(form.elements.flaggedAt.value) ?? '';
+    }
     view.current = data.current;
     updateShiftTimers(data.current);
   } catch (error) { if (error.status === 401) signIn(); }

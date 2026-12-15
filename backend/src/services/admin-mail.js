@@ -95,6 +95,15 @@ export function enqueueRegistration(data, config, user) {
   ]);
 }
 
+export function enqueuePatternReview(data, config, user, review) {
+  const labels = { held: 'Held key', click: 'Repeated clicks', motion: 'Repeated pointer movements' };
+  enqueue(data, config, user, review.flaggedAt, 'Portal activity needs review', [
+    labels[review.kind] + ' detected for at least 15 minutes in the attendance portal.',
+    'First observed: ' + dateTime.format(review.start) + ' IST',
+    'Open the attendance report for the employee’s explanation. This flag does not change attendance totals.'
+  ]);
+}
+
 export function notifyAdditionalDevice(data, config, user, now) {
   const details = ['Another browser or device signed in while an existing session was active.',
     'Sign-in time: ' + dateTime.format(now) + ' IST',

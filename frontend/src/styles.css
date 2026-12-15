@@ -53,6 +53,9 @@ h2 { font-size: 1.2rem; }
 .hero .actions form { max-width: 100%; }
 .shift-note { grid-column: 1 / -1; margin: 0; padding-top: 12px; border-top: 1px solid var(--line); font-size: .875rem; }
 .location-link { color: var(--accent-ink); }
+.pattern-review { margin-block: 12px; overflow-wrap: anywhere; white-space: normal; }
+.pattern-review p { margin-block: 6px; }
+.pattern-review textarea { min-height: 5rem; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 16px; }
 .stats { display: grid; grid-template-columns: minmax(0, 1fr); border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
 .stat { padding: 10px 12px; min-width: 0; }

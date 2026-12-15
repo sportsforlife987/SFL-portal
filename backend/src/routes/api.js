@@ -4,7 +4,7 @@ import { at, dayOf, validDay } from '../utils/time.js';
 import { breakTypes, changeStatus, recordScreenTracking, summarize } from '../services/attendance.js';
 import { enqueueAgentNotification, enqueueRegistration, enqueueTimeAlerts, enqueueEmergencyLogout, enqueueShiftLogin, enqueueShiftLogout } from '../services/admin-mail.js';
 import { labelLocation, officeSite } from '../services/location-labels.js';
-import { notifyAdditionalDevice } from '../services/admin-mail.js';
+import { enqueuePatternReview, notifyAdditionalDevice } from '../services/admin-mail.js';
 
 const hour = 3_600_000;
 const findings = ['Missed break update', 'Idle time while logged in', 'False or proxy entries'];
@@ -166,7 +166,8 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       .filter(row => teamAccess || row.id === user.id)
       .sort((a, b) => a.day.localeCompare(b.day) || a.id.localeCompare(b.id))
       .map(row => {
-        const { emergencyLogout, correctionRequest, officeNetwork, ...summary } = summarize(row, now);
+        const { emergencyLogout, correctionRequest, officeNetwork, patternSession, activityReviews, ...summary } = summarize(row, now);
+        if (activityReviews && user.role !== 'management') summary.activityReviews = activityReviews;
         const trial = Boolean(inTrial(row.day));
         const month = row.id + '/' + row.day.slice(0, 7);
         const incidents = summary.flags.filter(flag => flag !== 'Productive hours below 8' ||
@@ -181,7 +182,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       .filter(row => row.day >= from && row.day <= to)
       .reverse();
     const current = state.records[key(user.id, today)] ?? newRecord(user.id, today);
-    const { officeNetwork: _officeNetwork, ...currentSummary } = summarize(current, now);
+    const { officeNetwork: _officeNetwork, patternSession: _session, ...currentSummary } = summarize(current, now);
     const agents = teamAccess ? state.users.filter(item => item.role === 'agent' && !pendingApproval(item)) : [];
     return json(res, {
       user: safeUser(user), today, trial: state.trial, current: currentSummary, rows, officeSite,
@@ -192,6 +193,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
         const { status, workMode, inactivityActive, loginLocation, logoutLocation, flags } = summarize(record, now);
         return { id, name, city, status: inactivityActive ? 'Screen inactivity' : status, workMode,
           timing: flags.filter(flag => ['Late login', 'Early logout'].includes(flag)),
+          activityReviews: record.activityReviews,
           lateReason: record.lateReason, end: record.end, logoutLocation: workMode === 'office' ? logoutLocation : undefined,
           start: record.start, loginLocation: workMode === 'office' ? loginLocation : undefined,
           officeNetwork: record.officeNetwork };
@@ -237,12 +239,46 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       const record = data.records[key(user.id, today)];
       requireInput(record?.start != null && record.end == null, 'An active shift is required.', 409);
       recordScreenTracking(record, input.state, now, input.tabId);
+      if (input.state !== 'active') delete record.patternSession;
       if (adminMail) enqueueTimeAlerts(data, adminMail, user, record, now);
       const { inactivityActive, inactivitySeconds, productiveMinutes, breakMinutes, breakTimeCritical, breakWarningDue,
         trackingGaps, untrackedSeconds } = summarize(record, now);
       return { inactivityActive, inactivitySeconds, productiveMinutes, breakMinutes, breakTimeCritical, breakWarningDue,
         trackingGaps, untrackedSeconds };
     }));
+  }
+  if (route === '/api/activity-pattern' && user.role === 'agent') {
+    requireInput(input.day === today && ['held', 'click', 'motion'].includes(input.kind) &&
+      typeof input.id === 'string' && /^[a-f0-9-]{36}$/i.test(input.id), 'Invalid activity update.');
+    return json(res, await store.update(data => {
+      const row = data.records[key(user.id, today)];
+      requireInput(row?.start != null && row.end == null && !row.breaks.some(item => item.end == null),
+        'An active working shift is required.', 409);
+      const previous = row.patternSession;
+      if (!previous || previous.id !== input.id || previous.kind !== input.kind || now - previous.last > 40_000) {
+        row.patternSession = { id: input.id, kind: input.kind, start: now, last: now };
+        return {};
+      }
+      previous.last = Math.max(previous.last, now);
+      if (previous.flagged || now - previous.start < 15 * 60_000) return {};
+      previous.flagged = true;
+      const review = { kind: previous.kind, start: previous.start, flaggedAt: now };
+      (row.activityReviews ??= []).push(review);
+      if (adminMail) enqueuePatternReview(data, adminMail, user, review);
+      return { flagged: true };
+    }));
+  }
+  if (route === '/api/explain-activity' && user.role === 'agent') {
+    const reason = typeof input.reason === 'string' && input.reason.trim();
+    requireInput(validDay(input.day) && Number.isSafeInteger(input.flaggedAt) && reason && reason.length <= 500,
+      'Enter an explanation of up to 500 characters.');
+    await store.update(data => {
+      const review = data.records[key(user.id, input.day)]?.activityReviews?.find(item => item.flaggedAt === input.flaggedAt);
+      requireInput(review && !review.explanation, 'No pending explanation for this activity.', 409);
+      review.explanation = reason;
+      review.explainedAt = now;
+    });
+    return json(res, {});
   }
   if (route === '/api/late-reason' && user.role === 'agent') {
     const reason = typeof input.reason === 'string' && input.reason.trim();
@@ -278,6 +314,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       }
       try { changeStatus(record, input.action, input.type, now); }
       catch (error) { requireInput(false, error.message, 409); }
+      delete record.patternSession;
       if (locationField) record[locationField] = location;
       if (input.action === 'login' && record.workMode === 'office' && checkOfficeNetwork) {
         record.officeNetwork = checkOfficeNetwork(req);
