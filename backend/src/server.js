@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { openStore, credentials } from './models/store.js';
 import { api } from './routes/api.js';
-import { checkActiveShifts, deliverAdminMail, enqueueWeeklyAttendance, mailConfig } from './services/admin-mail.js';
+import { checkActiveShifts, deliverAdminMail, enqueueDailyAttendance, enqueueWeeklyAttendance, mailConfig } from './services/admin-mail.js';
 import { officeNetworkCheck } from './services/office-network.js';
 
 const store = openStore(process.env.ATTENDANCE_DB || fileURLToPath(new URL('../data/system1.sqlite', import.meta.url)));
@@ -65,6 +65,7 @@ server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1',
       try {
         const now = Date.now();
         if (now >= nextWeeklyCheck) {
+          await enqueueDailyAttendance(store, adminMail, now);
           await enqueueWeeklyAttendance(store, adminMail, now);
           nextWeeklyCheck = now + 60_000;
         }

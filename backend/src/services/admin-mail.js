@@ -11,9 +11,12 @@ const emailAddress = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+
 const agentAddress = email => emailAddress.test(email ?? '') && email.endsWith('@sportsforlife.in');
 
 export function mailConfig(env) {
-  const to = env.ATTENDANCE_ADMIN_EMAIL?.trim();
+  const productionAdmin = env.VERCEL_ENV === 'production' ? 'roopesh.kumar@sportsforlife.in' : undefined;
+  const to = env.ATTENDANCE_ADMIN_EMAIL?.trim() || productionAdmin;
   const copy = env.ATTENDANCE_ADMIN_COPY?.trim();
-  const cc = emailAddress.test(copy ?? '') && copy.toLowerCase() !== to?.toLowerCase() ? copy : undefined;
+  const copies = [copy, productionAdmin].filter(address => emailAddress.test(address ?? '') &&
+    address.toLowerCase() !== to?.toLowerCase());
+  const cc = [...new Set(copies.map(address => address.toLowerCase()))].join(', ') || undefined;
   const from = env.ATTENDANCE_MAIL_FROM?.trim();
   const apiKey = env.RESEND_API_KEY?.trim();
   if (!emailAddress.test(to ?? '') || !emailAddress.test(from ?? '')) return null;
@@ -39,6 +42,43 @@ function enqueue(data, config, user, time, subject, details, recipient) {
       ...details
     ].join('\n')
   };
+}
+
+export async function enqueueDailyAttendance(store, config, now = Date.now()) {
+  const day = dayOf(now);
+  if (now < at(day, '21:00') || (await store.read()).dailyAttendanceDay === day) return;
+  await store.update(data => {
+    if (data.dailyAttendanceDay === day) return;
+    const agents = data.users.filter(user => user.role === 'agent' && !user.removedAt &&
+      (user.registeredAt == null || user.approvedAt != null));
+    const details = [];
+    const counts = new Map();
+    let productive = 0;
+    let started = 0;
+    for (const agent of agents) {
+      const record = data.records[agent.id + '/' + day];
+      const row = record && summarize(record, now);
+      const status = { off: 'Rostered off', leave: 'Approved leave', 'Not started': 'Not logged in' }[row?.status] ??
+        (row?.start == null ? 'Not logged in' : row.end == null ? 'Open shift' : 'Logged out');
+      counts.set(status, (counts.get(status) ?? 0) + 1);
+      details.push(agent.name + ' (' + agent.id + ') — ' + status);
+      if (row?.start == null) continue;
+      started++;
+      productive += row.productiveMinutes;
+      details.push('Productive: ' + row.productiveMinutes + ' min | Breaks: ' + duration(totalBreakMs(record, now)) +
+        ' | Screen inactivity: ' + (row.screenTracking || row.screenInactivity?.length ? duration(row.inactivitySeconds * 1000) : 'Not tracked') +
+        ' | Tracking gaps: ' + (row.screenTracking ? duration(row.untrackedSeconds * 1000) : 'Not tracked'));
+      if (row.flags.length) details.push('Flags: ' + row.flags.join(', '));
+      details.push('');
+    }
+    enqueue(data, config, null, now, 'Daily team attendance (' + day + ')', [
+      'As of ' + dateTime.format(now) + ' IST', 'Total agents: ' + agents.length,
+      ...Array.from(counts, ([status, count]) => status + ': ' + count),
+      'Average productive time per started shift: ' + (started ? duration(Math.round(productive / started) * 60000) : 'No shifts'),
+      'Open shifts show provisional totals.', '', ...details
+    ]);
+    data.dailyAttendanceDay = day;
+  });
 }
 
 export async function enqueueWeeklyAttendance(store, config, now = Date.now()) {
@@ -120,12 +160,49 @@ export function enqueueShiftLogin(data, config, user, record) {
   ]);
 }
 
+const breakNames = { beforeLunch: 'Before lunch', lunch: 'Lunch', afterLunch: 'After lunch' };
+
+function duration(ms) {
+  const seconds = Math.floor(ms / 1000);
+  return Math.floor(seconds / 3600) + 'h ' + Math.floor(seconds / 60) % 60 + 'm ' + seconds % 60 + 's';
+}
+
+export function enqueueLateReason(data, config, user, record, now) {
+  enqueue(data, config, user, now, 'Late login reason', [
+    'Shift login: ' + dateTime.format(record.start) + ' IST',
+    'Submitted at: ' + dateTime.format(now) + ' IST',
+    'Reason: ' + record.lateReason
+  ]);
+}
+
+export function enqueueBreakNotice(data, config, user, record, now) {
+  const item = record.breaks.at(-1);
+  const ended = item.end != null;
+  enqueue(data, config, user, now, ended ? 'Break ended' : 'Break started', [
+    'Break: ' + breakNames[item.type],
+    'Started: ' + dateTime.format(item.start) + ' IST',
+    ...(ended ? ['Ended: ' + dateTime.format(item.end) + ' IST',
+      'Duration: ' + duration(item.end - item.start)] : []),
+    'Total break time so far: ' + duration(totalBreakMs(record, now))
+  ]);
+}
+
 export function enqueueShiftLogout(data, config, user, record) {
-  enqueue(data, config, user, record.end, 'Shift logout', [
+  const row = summarize(record, record.end);
+  const tracked = record.screenTracking || record.screenInactivity?.length;
+  enqueue(data, config, user, record.end, 'Shift logout and daily summary', [
+    'Shift login: ' + dateTime.format(record.start) + ' IST',
     'Shift logout: ' + dateTime.format(record.end) + ' IST',
-    ...(summarize(record, record.end).flags.includes('Early logout') ? ['Status: Early logout'] : []),
+    'Total shift time: ' + duration(record.end - record.start),
+    'Productive time: ' + Math.floor(row.productiveMinutes / 60) + 'h ' + row.productiveMinutes % 60 + 'm',
+    'Total break time (' + record.breaks.length + '): ' + duration(totalBreakMs(record, record.end)),
+    ...record.breaks.map(item => '  ' + breakNames[item.type] + ': ' + duration(item.end - item.start)),
+    'Screen inactivity: ' + (tracked ? duration(row.inactivitySeconds * 1000) : 'Not tracked'),
+    'Tracking gaps: ' + (record.screenTracking ? duration(row.untrackedSeconds * 1000) : 'Not tracked'),
+    ...(record.lateReason ? ['Late login reason: ' + record.lateReason] : []),
+    ...(row.flags.includes('Early logout') ? ['Status: Early logout'] : []),
     ...(record.workMode === 'office' ? ['Office location: ' +
-      (summarize(record, record.end).logoutLocation?.withinOfficeRadius ? 'Within radius' : 'Unverified — review required')] : [])
+      (row.logoutLocation?.withinOfficeRadius ? 'Within radius' : 'Unverified — review required')] : [])
   ]);
 }
 
@@ -159,7 +236,12 @@ function pendingIdleAlerts(record, now) {
 }
 
 function breakWarningDue(record, now) {
-  return !record.breakWarningAt && totalBreakMs(record, now) > 45 * 60_000;
+  return !record.breakWarningAt && totalBreakMs(record, now) >= 50 * 60_000;
+}
+
+function productiveReminderDue(record, now) {
+  return !record.productiveReminderAt && record.start != null && record.end == null &&
+    now >= at(record.day, '18:00') && now < at(record.day, '19:15');
 }
 
 function reminderDue(record, now) {
@@ -169,8 +251,16 @@ function reminderDue(record, now) {
 export function enqueueTimeAlerts(data, config, user, record, now) {
   if (breakWarningDue(record, now)) {
     record.breakWarningAt = now;
-    enqueueAgentNotification(data, config, user.id, now, 'Break time exceeded 45 minutes', [
-      'Your combined breaks on ' + record.day + ' have exceeded 45 minutes. The daily allowance is 60 minutes.'
+    enqueueAgentNotification(data, config, user.id, now, 'Break time reached 50 minutes', [
+      'Your combined breaks on ' + record.day + ' have reached 50 minutes. The daily allowance is 60 minutes.'
+    ]);
+  }
+  if (productiveReminderDue(record, now)) {
+    record.productiveReminderAt = now;
+    const remaining = 480 - summarize(record, now).productiveMinutes;
+    if (remaining > 0) enqueueAgentNotification(data, config, user.id, now, 'Productive time remaining', [
+      'As of ' + dateTime.format(now) + ' IST, you need ' + remaining + ' more productive minutes to reach 8 hours.',
+      'Normal logout also requires 7 PM IST or later.'
     ]);
   }
   if (reminderDue(record, now)) {
@@ -196,7 +286,7 @@ export async function checkActiveShifts(store, config, now = Date.now()) {
   const yesterday = dayOf(now - 86_400_000);
   const needsAlert = record => record.end == null && record.start != null &&
     ((record.day === yesterday && !record.missedLogoutAlertAt && !record.approvals?.includes('Missed logout')) ||
-    (record.day === today && (breakWarningDue(record, now) || reminderDue(record, now) ||
+    (record.day === today && (productiveReminderDue(record, now) || breakWarningDue(record, now) || reminderDue(record, now) ||
       exceededBreakLimit(record, now) || pendingIdleAlerts(record, now).length > 0)));
   if (!Object.values((await store.read()).records).some(needsAlert)) return;
   await store.update(data => {
@@ -247,7 +337,7 @@ export async function deliverAdminMail(store, config, send = fetch, now = Date.n
         'Content-Type': 'application/json',
         'Idempotency-Key': id
       },
-      body: JSON.stringify({ from, to: [to], cc: cc ? [cc] : undefined, subject, text })
+      body: JSON.stringify({ from, to: [to], cc: cc?.split(', '), subject, text })
     });
     await response.body?.cancel();
     if (!response.ok) {

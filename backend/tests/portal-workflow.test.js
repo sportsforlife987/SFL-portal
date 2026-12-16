@@ -56,7 +56,7 @@ test('portal workflow from registration through shift, tracking, approval, corre
   await call('attendance', { action: 'login', location: agentLocation }, cookie);
   const live = (await call('dashboard?from=2026-11-01&to=2026-11-30', undefined, manager)).data;
   assert.deepEqual(live.liveAgents, [
-    { id: agent, name: 'Fixture agent', city: 'Mumbai', status: 'Working', workMode: 'home', start: now, timing: [] }
+    { id: agent, name: 'Fixture agent', city: 'Mumbai', status: 'Working', workMode: 'home', start: now, timing: [], productiveMinutes: 0 }
   ]);
   assert.deepEqual((await call('dashboard', undefined, cookie)).data.liveAgents, []);
   await call('late-reason', { day, reason: 'On time' }, cookie, 409);
@@ -182,6 +182,19 @@ test('portal workflow from registration through shift, tracking, approval, corre
   const device = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
   for (let n = 0; n < 2; n++) await call('sign-in', { id: agents[0].id, password, device });
   const notices = Object.values(store.read().adminMail);
+  const reasons = notices.filter(mail => mail.subject.includes('Late login reason'));
+  assert.equal(reasons.length, 1);
+  assert.match(reasons[0].text, /Reason: Train delay/);
+  const teamMail = notices.filter(mail => agents.some(agent => mail.text.includes('(' + agent.id + ')')));
+  const starts = teamMail.filter(mail => mail.subject.includes('Break started'));
+  assert.equal(starts.length, agents.length);
+  assert.ok(starts.every(mail => mail.adminNotice && mail.text.includes('Before lunch')));
+  const ends = teamMail.filter(mail => mail.subject.includes('Break ended'));
+  assert.equal(ends.length, 1);
+  assert.match(ends[0].text, /Duration: .*s/);
+  const summary = teamMail.find(mail => mail.subject.includes('daily summary'));
+  assert.match(summary.text, /Late login reason: Train delay/);
+  assert.match(summary.text, /Screen inactivity: Not tracked/);
   assert.equal(notices.filter(mail => mail.subject.includes('Multiple active sign-ins')).length, 1);
   assert.equal(notices.filter(mail => mail.subject.includes('New browser or device')).length, 1);
   const target = { id: agents[0].id };

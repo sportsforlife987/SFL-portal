@@ -4,7 +4,7 @@ import { at, dayOf, validDay } from '../utils/time.js';
 import { breakTypes, changeStatus, recordScreenTracking, summarize } from '../services/attendance.js';
 import { enqueueAgentNotification, enqueueRegistration, enqueueTimeAlerts, enqueueEmergencyLogout, enqueueShiftLogin, enqueueShiftLogout } from '../services/admin-mail.js';
 import { labelLocation, officeSite } from '../services/location-labels.js';
-import { enqueuePatternReview, notifyAdditionalDevice } from '../services/admin-mail.js';
+import { enqueueBreakNotice, enqueueLateReason, enqueuePatternReview, notifyAdditionalDevice } from '../services/admin-mail.js';
 
 const hour = 3_600_000;
 const findings = ['Missed break update', 'Idle time while logged in', 'False or proxy entries'];
@@ -190,8 +190,8 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       formerAgents: teamAccess ? state.users.filter(item => item.removedAt && rows.some(row => row.id === item.id)).map(safeUser) : [],
       liveAgents: user.role === 'manager' ? agents.map(({ id, name, city }) => {
         const record = state.records[key(id, today)] ?? newRecord(id, today);
-        const { status, workMode, inactivityActive, loginLocation, logoutLocation, flags } = summarize(record, now);
-        return { id, name, city, status: inactivityActive ? 'Screen inactivity' : status, workMode,
+        const { status, workMode, productiveMinutes, inactivityActive, loginLocation, logoutLocation, flags } = summarize(record, now);
+        return { id, name, city, productiveMinutes, status: inactivityActive ? 'Screen inactivity' : status, workMode,
           timing: flags.filter(flag => ['Late login', 'Early logout'].includes(flag)),
           activityReviews: record.activityReviews,
           lateReason: record.lateReason, end: record.end, logoutLocation: workMode === 'office' ? logoutLocation : undefined,
@@ -287,6 +287,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       const row = data.records[key(user.id, today)];
       requireInput(row?.start > at(today, '10:10') && !row.lateReason, 'No outstanding late login for today.', 409);
       row.lateReason = reason;
+      if (adminMail) enqueueLateReason(data, adminMail, user, row, now);
     });
     return json(res, {});
   }
@@ -320,6 +321,9 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
         record.officeNetwork = checkOfficeNetwork(req);
       }
       if (input.action === 'login' && adminMail) enqueueShiftLogin(data, adminMail, user, record);
+      if (adminMail && (input.action === 'break-start' || input.action === 'break-end')) {
+        enqueueBreakNotice(data, adminMail, user, record, now);
+      }
       if (input.action === 'logout' && adminMail) enqueueShiftLogout(data, adminMail, user, record);
       if (adminMail) enqueueTimeAlerts(data, adminMail, user, record, now);
       if (input.action === 'logout' && record.workMode === 'office' &&

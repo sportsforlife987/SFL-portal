@@ -53,7 +53,11 @@ Agents can submit one same-day explanation after a late login. Managers see the 
 
 The portal uses a random browser profile ID to warn the agent and admins about another sign-in while a session is active. Separate browsers, private windows and cleared storage can look like different devices. This does not identify physical hardware.
 
-Agents receive a warning after 45 cumulative break minutes and an open-shift reminder from 7:15 PM IST. The following day, unresolved missed logouts notify the agent and admins. Delivery depends on attendance updates and scheduled queue runs.
+Agents receive a warning at 50 cumulative break minutes. From 6 PM until 7:15 PM IST, an open shift below eight productive hours triggers one remaining-time email. Open-shift reminders start at 7:15 PM IST. The following day, unresolved missed logouts notify the agent and admins. Agent emails require Gmail and an approved work address.
+
+The first mail check from 9 PM to midnight IST queues a daily team snapshot for the configured admin recipients. Open shifts have provisional totals. The local server must be running or the hosted mail schedule must run during that window.
+
+The manager overview refreshes every five seconds while visible. Average productive time includes all shifts started today, including completed shifts. Expand Timeline beside a date in the attendance report for login, breaks, recorded screen inactivity, tracking interruptions and logout.
 
 With either mail provider enabled, SFL-portal queues a weekly attendance summary for the configured admin every Sunday at 9:00 AM IST. It covers the previous seven completed days, Sunday through Saturday. The email lists each approved agent’s completed shifts, productive time from those shifts, missed attendance, incomplete shifts, late logins, and approved leave. If the server is offline at the scheduled time, it queues the latest due summary when it starts again. It does not replay older missed weeks.
 
@@ -89,7 +93,9 @@ Restart SFL-portal after saving the settings. Only the configured admin address 
 - **New agent registration** identifies the applicant awaiting approval.
 - **Shift login** includes the agent's details and login time in IST. Logins after 10:10 AM IST generate one **Late shift login** email instead.
 - **Screen idle time** triggers separate alerts after 30 and 60 cumulative minutes per shift, excluding recorded breaks. Each threshold triggers once.
-- **Shift logout** includes the agent's details and logout time in IST.
+- **Late login reason** sends the agent's explanation to the configured admin recipients when submitted.
+- **Break started** and **Break ended** include the break type, IST times and running total. The end notice includes the duration.
+- **Shift logout and daily summary** includes login and logout times, elapsed and productive time, individual and total breaks, screen inactivity, tracking gaps and any submitted late reason. Unavailable tracking is marked as such. The summary requires a recorded shift logout.
 - **Break limit exceeded** is sent once per shift when total break time goes over 60 minutes, including an active break. The admin report displays a red label in the Breaks column.
 - **Emergency logout request** directs the admin to the portal to review the request.
 

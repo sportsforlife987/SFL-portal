@@ -5,6 +5,7 @@ import { api } from '../src/routes/api.js';
 import { credentials, openStore } from '../src/models/store.js';
 import { checkActiveShifts, deliverAdminMail, enqueueAgentNotification, enqueueBreakLimitAlert, enqueueShiftLogin, enqueueWeeklyAttendance, mailConfig } from '../src/services/admin-mail.js';
 import { summarize } from '../src/services/attendance.js';
+import { enqueueDailyAttendance, enqueueShiftLogout } from '../src/services/admin-mail.js';
 import { officeSite } from '../src/services/location-labels.js';
 import { at } from '../src/utils/time.js';
 import { officeNetworkCheck } from '../src/services/office-network.js';
@@ -13,6 +14,24 @@ const config = { to: 'admin@example.com', from: 'attendance@example.com', apiKey
 const agent = { id: 'agent', name: 'Example Agent', city: 'Mumbai', role: 'agent' };
 const password = 'test-password';
 const day = '2026-12-11';
+
+test('logout summary separates breaks, inactivity and tracking gaps without double counting', () => {
+  const data = {};
+  const time = value => at(day, value);
+  enqueueShiftLogout(data, config, agent, {
+    day, start: time('10:00'), end: time('19:00'),
+    breaks: [{ type: 'lunch', start: time('13:00'), end: time('13:30') }],
+    screenInactivity: [{ start: time('12:50'), end: time('13:05') }],
+    screenTracking: { lastSeen: time('19:00'), gaps: [{ start: time('14:00'), end: time('14:05') }] }
+  });
+  const [mail] = Object.values(data.adminMail);
+  assert.equal(mail.to, config.to);
+  assert.match(mail.text, /Total shift time: 9h 0m 0s/);
+  assert.match(mail.text, /Lunch: 0h 30m 0s/);
+  assert.match(mail.text, /Screen inactivity: 0h 10m 0s/);
+  assert.match(mail.text, /Tracking gaps: 0h 5m 0s/);
+  assert.match(mail.text, /Productive time: 8h 15m/);
+});
 
 test('office network checks use only trusted IP evidence and flag known VPN ranges', () => {
   const check = officeNetworkCheck({
@@ -275,7 +294,7 @@ test('cumulative breaks alert once, immediately after the 60 minute threshold', 
   assert.ok(summarize(state.records.example, threshold + 10_000).breakLimitExceeded);
 });
 
-test('45-minute warning, open shift reminder and missed logout are sent once to the intended recipients', async () => {
+test('50-minute warning, open shift reminder and missed logout are sent once to the intended recipients', async () => {
   const store = openStore(':memory:');
   const user = { ...agent, id: 'test@sportsforlife.in' };
   const gmail = { ...config, provider: 'gmail' };
@@ -291,12 +310,12 @@ test('45-minute warning, open shift reminder and missed logout are sent once to 
     await checkActiveShifts(store, gmail, now);
     return Object.values(store.read().adminMail ?? {});
   };
-  assert.equal((await check(at(day, '13:35'))).length, 0);
-  const warning = await check(at(day, '13:35') + 1);
+  assert.equal((await check(at(day, '13:40') - 1)).length, 0);
+  const warning = await check(at(day, '13:40'));
   assert.equal(warning.length, 1);
   assert.equal(warning[0].to, user.id);
-  assert.match(warning[0].subject, /45 minutes/);
-  store.update(data => { data.records.shift.breaks[1].end = at(day, '13:36'); });
+  assert.match(warning[0].subject, /50 minutes/);
+  store.update(data => { data.records.shift.breaks[1].end = at(day, '13:40'); });
   assert.equal((await check(at(day, '19:14'))).length, 1);
   const reminders = await check(at(day, '19:15'));
   assert.equal(reminders.length, 2);
@@ -304,6 +323,43 @@ test('45-minute warning, open shift reminder and missed logout are sent once to 
   const missed = await check(at('2026-12-12', '00:01'));
   assert.deepEqual(missed.slice(2).map(mail => mail.to), [gmail.to, user.id]);
   assert.ok(missed.slice(2).every(mail => mail.subject.includes('Missed shift logout')));
+});
+
+test('remaining time and team snapshot use IST and queue only once', async () => {
+  const store = openStore(':memory:');
+  const user = { ...agent, id: 'test@sportsforlife.in' };
+  const gmail = { ...config, provider: 'gmail' };
+  store.update(data => {
+    data.users.push(user, { ...agent, id: 'away' });
+    data.records[user.id + '/' + day] = { id: user.id, day, start: at(day, '11:00'), breaks: [] };
+    data.records['away/' + day] = { id: 'away', day, disposition: 'leave', breaks: [] };
+  });
+  const messages = () => Object.values(store.read().adminMail ?? {});
+  await checkActiveShifts(store, gmail, at(day, '17:59'));
+  assert.equal(messages().length, 0);
+  for (const time of ['18:00', '18:05']) await checkActiveShifts(store, gmail, at(day, time));
+  assert.equal(messages().length, 1);
+  assert.equal(messages()[0].to, user.id);
+  assert.match(messages()[0].text, /60 more productive minutes/);
+  await enqueueDailyAttendance(store, gmail, at(day, '20:59'));
+  assert.equal(messages().length, 1);
+  for (const time of ['21:00', '21:01']) await enqueueDailyAttendance(store, gmail, at(day, time));
+  assert.equal(messages().length, 2);
+  assert.equal(messages()[1].to, gmail.to);
+  assert.match(messages()[1].text, /Open shift/);
+  assert.match(messages()[1].text, /Approved leave/);
+  assert.match(messages()[1].text, /Productive: 600 min/);
+});
+
+test('production includes Roopesh once on admin mail and preserves existing copies', () => {
+  const address = 'roopesh.kumar@sportsforlife.in';
+  const env = { VERCEL_ENV: 'production', ATTENDANCE_MAIL_FROM: config.from, RESEND_API_KEY: 'test' };
+  assert.equal(mailConfig(env).to, address);
+  assert.equal(mailConfig({ ...env, ATTENDANCE_ADMIN_EMAIL: address.toUpperCase() }).cc, undefined);
+  env.ATTENDANCE_ADMIN_EMAIL = config.to;
+  assert.equal(mailConfig({ ...env, ATTENDANCE_ADMIN_COPY: address }).cc, address);
+  assert.equal(mailConfig({ ...env, ATTENDANCE_ADMIN_COPY: 'copy@example.com' }).cc, 'copy@example.com, ' + address);
+  assert.equal(mailConfig({ ...env, VERCEL_ENV: 'preview' }).cc, undefined);
 });
 
 test('admin delivery requires a sender, a single recipient and an API key', () => {

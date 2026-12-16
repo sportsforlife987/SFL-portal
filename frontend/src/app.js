@@ -220,16 +220,29 @@ function shiftActivity(current) {
   });
   for (const item of current.breaks) {
     const name = breakNames[item.type] ?? 'Break';
-    events.push({ at: item.start, label: name + ' started' });
-    if (item.end != null) events.push({ at: item.end, label: name + ' ended' });
+    events.push({ at: item.start, label: name + ' started', kind: 'break' });
+    if (item.end != null) events.push({ at: item.end, label: 'Resumed after ' + name.toLowerCase() });
   }
-  if (current.end != null) events.push({ at: current.end, label: 'Shift logout',
+  for (const item of current.screenInactivity ?? []) {
+    events.push({ at: item.start, label: 'Screen inactive', kind: 'idle' });
+    if (item.end != null && item.end !== current.end && !current.breaks.some(b => b.start === item.end) &&
+      !current.trackingGaps?.some(g => g.start === item.end)) {
+      events.push({ at: item.end, label: 'Screen active' });
+    }
+  }
+  for (const gap of current.trackingGaps ?? []) {
+    events.push({ at: gap.start, label: 'Tracking interrupted', kind: 'gap' });
+    if (gap.end !== current.end && gap.end <= current.screenTracking?.lastSeen) {
+      events.push({ at: gap.end, label: 'Tracking resumed' });
+    }
+  }
+  if (current.end != null) events.push({ at: current.end, label: 'Shift logout', kind: 'end',
     alert: current.flags.includes('Early logout') ? 'Early logout' : '' });
-  return `<section class="shift-activity" aria-labelledby="shift-activity-title">
-    <h3 id="shift-activity-title">Shift activity</h3>
+  return `<section class="shift-activity" aria-label="Daily activity timeline">
+    <h3>Daily activity · IST</h3>
     ${events.length ? `<ol>${events.sort((left, right) => left.at - right.at).map(event => `<li>
       <time datetime="${new Date(event.at).toISOString()}">${time(event.at)}</time>
-      <span>${esc(event.label)}</span>
+      <span class="event-label" data-kind="${event.kind ?? 'active'}">${esc(event.label)}</span>
       ${event.alert ? '<span class="attendance-alert">' + esc(event.alert) + '</span>' : ''}
     </li>`).join('')}</ol>` : '<p class="subtle">Your shift activity will appear after you log in for your shift.</p>'}
   </section>`;
@@ -401,26 +414,31 @@ function officeNetworkLabel(status) {
 function liveAttendance(agents, officeSite) {
   const order = ['Working', 'Screen inactivity', 'On break', 'Not started', 'Logged out', 'off', 'leave'];
   const statuses = {
-    'Screen inactivity': 'Away', 'Not started': 'Not logged in',
+    'Screen inactivity': 'Inactive', 'Not started': 'Not logged in',
     off: 'Rostered day off', leave: 'Approved leave'
   };
   const sorted = [...agents].sort((a, b) =>
     order.indexOf(a.status) - order.indexOf(b.status) || a.name.localeCompare(b.name));
   const counts = new Map();
   for (const { status } of agents) counts.set(status, (counts.get(status) ?? 0) + 1);
-  const summary = [['Working', 'Working'], ['Screen inactivity', 'Away'],
-    ['On break', 'On break'], ['Not started', 'Not logged in']];
+  const started = agents.filter(agent => agent.start != null);
+  const average = started.length ? duration(Math.round(started.reduce((sum, agent) =>
+    sum + agent.productiveMinutes, 0) / started.length)) : '—';
+  const summary = [['Working', 'Working'], ['On break', 'On break'], ['Screen inactivity', 'Inactive'],
+    ['Not started', 'Not logged in'], ['leave', 'Approved leave'], ['off', 'Rostered off'], ['Logged out', 'Logged out']];
   return `<div class="board-heading"><h2 id="live-attendance-title">Today’s agents</h2>
-    <span class="board-total">${agents.length} ${agents.length === 1 ? 'agent' : 'agents'}</span></div>
+    <span class="board-total">Total agents · ${agents.length} · Updates every 5 seconds</span></div>
     ${sorted.length ? `<dl class="board-summary" aria-label="Current shift status totals">
       ${summary.map(([status, label]) => `<div><dt><span class="board-dot" data-status="${status}"></span>${label}</dt>
         <dd>${counts.get(status) ?? 0}</dd></div>`).join('')}
+      <div><dt>Avg. productive time</dt><dd>${average}</dd><small>Started shifts</small></div>
     </dl><div class="table-wrap board-table" role="region" aria-labelledby="live-attendance-title" tabindex="0">
       <table><thead><tr><th scope="col">Agent</th><th scope="col">Status</th><th scope="col">Work location</th><th scope="col">Login location</th><th scope="col">Logout location</th></tr></thead>
       <tbody>${sorted.map(agent => `<tr>
         <th scope="row"><span class="board-agent-name">${esc(agent.name)}</span>
           <small>${esc(agent.city)} · ${esc(agent.id)}</small></th>
         <td><span class="presence-status" data-status="${esc(agent.status)}">${esc(statuses[agent.status] ?? agent.status)}</span>
+          ${agent.start != null ? '<br><small>Productive · ' + duration(agent.productiveMinutes) + '</small>' : ''}
           ${(agent.timing ?? []).map(flag => '<br><span class="attendance-alert">' + esc(flag) + '</span>').join('')}
           ${agent.timing?.includes('Late login') ? '<br><small>' + esc(agent.lateReason || 'Reason pending') + '</small>' : ''}
           ${reviewDetails(agent)}</td>
@@ -589,7 +607,7 @@ function report(data) {
     <tbody>${rows.map(row => {
       const lateForShift = data.user.role === 'manager' && row.flags.includes('Late login');
       const reviewFlags = lateForShift ? row.flags.filter(flag => flag !== 'Late login') : row.flags;
-      return `<tr><td>${row.day}</td>${manager ? '<td>' + esc(ids.get(row.id) ?? row.id) + '</td>' : ''}
+      return `<tr><td>${row.day}${row.start == null ? '' : '<details><summary>Timeline</summary>' + shiftActivity(row) + '</details>'}</td>${manager ? '<td>' + esc(ids.get(row.id) ?? row.id) + '</td>' : ''}
       <td>${esc(row.status)}</td><td>${workModeLabel(row.workMode)}</td>
       <td>${time(row.start)}${lateForShift ? '<br><span class="attendance-alert">Late for shift</span>' : ''}
         ${row.lateReason ? '<br><small>' + esc(row.lateReason) + '</small>' : ''}</td>
@@ -897,13 +915,24 @@ function inactivityStatus(current) {
 
 function breakNote(current) {
   if (current.breakTimeCritical || current.breakMinutes > 60) return 'Over the 60 min limit';
-  return current.breakWarningDue || current.breakMinutes > 45 ? 'Over 45 min · 60 min daily limit' : 'of 60 min';
+  return current.breakWarningDue || current.breakMinutes >= 50 ? '50 min reached · 60 min daily limit' : 'of 60 min';
 }
 
 function updateShiftTimers(current) {
   const productive = document.querySelector('#productive');
   if (!productive) return;
   productive.textContent = duration(current.productiveMinutes);
+  const timeline = document.querySelector('.hero .shift-activity');
+  if (timeline) {
+    const template = document.createElement('template');
+    template.innerHTML = shiftActivity(current);
+    const next = template.content.firstElementChild;
+    if (!timeline.isEqualNode(next)) {
+      const scroll = timeline.querySelector('ol')?.scrollTop ?? 0;
+      timeline.replaceWith(next);
+      if (scroll) next.querySelector('ol').scrollTop = scroll;
+    }
+  }
   document.querySelector('#break-time').textContent = duration(current.breakMinutes);
   document.querySelector('#break-stat').dataset.critical = String(current.breakTimeCritical);
   document.querySelector('#break-time-note').textContent = breakNote(current);

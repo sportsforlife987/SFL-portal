@@ -124,7 +124,7 @@ export function summarize(record, now) {
     start == null ? (disposition === 'working' ? 'Not started' : disposition ?? 'Not started') :
     day < dayOf(now) ? 'Incomplete' : breaks.some(item => item.end == null) ? 'On break' : 'Working';
   return { ...record, status, flags, breakMinutes: minutes(breakMs), breakLimitExceeded,
-    breakWarningDue: breakMs > 45 * minute,
+    breakWarningDue: breakMs >= 50 * minute,
     inactivitySeconds: Math.floor(inactivityMs / 1000),
     trackingGaps: gaps, untrackedSeconds: Math.floor(untrackedMs / 1000),
     inactivityActive: status === 'Working' && lastIdle?.end == null && Boolean(lastIdle) &&

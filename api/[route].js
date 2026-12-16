@@ -3,7 +3,7 @@ import { attachDatabasePool, ipAddress, waitUntil } from '@vercel/functions';
 import { api } from '../backend/src/routes/api.js';
 import { credentials } from '../backend/src/models/store.js';
 import { openPostgresStore } from '../backend/src/models/postgres-store.js';
-import { checkActiveShifts, deliverAdminMail, enqueueWeeklyAttendance, mailConfig } from '../backend/src/services/admin-mail.js';
+import { checkActiveShifts, deliverAdminMail, enqueueDailyAttendance, enqueueWeeklyAttendance, mailConfig } from '../backend/src/services/admin-mail.js';
 import { officeNetworkCheck } from '../backend/src/services/office-network.js';
 
 const mail = process.env.VERCEL_ENV === 'production' ? mailConfig(process.env) : null;
@@ -64,6 +64,7 @@ async function handler(request) {
       }
       if (!mail) return new Response('Production email is not configured.', { status: 503, headers });
       const store = await storeForDeployment();
+      await enqueueDailyAttendance(store, mail);
       await enqueueWeeklyAttendance(store, mail);
       await checkActiveShifts(store, mail);
       await deliverMail(store, 4);

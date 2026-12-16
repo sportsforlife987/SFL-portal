@@ -139,9 +139,15 @@ button:disabled { opacity: .65; cursor: wait; }
 .board-summary dt { display: flex; gap: 7px; align-items: center; color: var(--muted); font-size: .84rem; }
 .board-summary dd { margin: 5px 0 0; font: 650 1.85rem/1 var(--meter-font); font-variant-numeric: tabular-nums; }
 .board-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
-.board-dot[data-status="Working"] { background: light-dark(#2468cb, #91c0ff); }
-.board-dot[data-status="Screen inactivity"] { background: light-dark(#aa7003, #ffe095); }
-.board-dot[data-status="On break"] { background: light-dark(#915294, #e0acef); }
+.event-label { display: flex; align-items: baseline; gap: 8px; white-space: normal; }
+.event-label::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.board-dot[data-status="Working"], [data-kind="active"]::before { background: light-dark(#15804e, #64dda3); }
+.board-dot[data-status="Screen inactivity"], [data-kind="idle"]::before { background: light-dark(#d35c12, #ffa05c); }
+.board-dot[data-status="On break"], [data-kind="break"]::before { background: light-dark(#c49700, #ffe095); }
+.board-dot[data-status="Not started"], [data-kind="end"]::before { background: light-dark(#c43545, #ff909a); }
+.board-dot[data-status="leave"] { background: light-dark(#2468cb, #91c0ff); }
+td .shift-activity { width: min(24rem, 75vw); margin-top: 8px; }
+.shift-activity ol { max-height: 28rem; overflow: auto; }
 .board-table thead th { color: var(--muted); background: transparent; font-weight: 650; }
 .board-table tbody th { background: transparent; white-space: normal; overflow-wrap: anywhere; }
 .board-table tbody tr:last-child > * { border-bottom: 0; }
