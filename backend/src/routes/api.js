@@ -182,7 +182,8 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       .filter(row => row.day >= from && row.day <= to)
       .reverse();
     const current = state.records[key(user.id, today)] ?? newRecord(user.id, today);
-    const { officeNetwork: _officeNetwork, patternSession: _session, ...currentSummary } = summarize(current, now);
+    const { officeNetwork: _officeNetwork, patternSession: _session, ...currentSummary } =
+      summarize(current, now, { includeProgress: true });
     const agents = teamAccess ? state.users.filter(item => item.role === 'agent' && !pendingApproval(item)) : [];
     return json(res, {
       user: safeUser(user), today, trial: state.trial, current: currentSummary, rows, officeSite,
@@ -242,9 +243,9 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       if (input.state !== 'active') delete record.patternSession;
       if (adminMail) enqueueTimeAlerts(data, adminMail, user, record, now);
       const { inactivityActive, inactivitySeconds, productiveMinutes, breakMinutes, breakTimeCritical, breakWarningDue,
-        trackingGaps, untrackedSeconds } = summarize(record, now);
+        trackingGaps, untrackedSeconds, shiftProgress } = summarize(record, now, { includeProgress: true });
       return { inactivityActive, inactivitySeconds, productiveMinutes, breakMinutes, breakTimeCritical, breakWarningDue,
-        trackingGaps, untrackedSeconds };
+        trackingGaps, untrackedSeconds, shiftProgress };
     }));
   }
   if (route === '/api/activity-pattern' && user.role === 'agent') {

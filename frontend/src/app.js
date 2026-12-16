@@ -1,4 +1,5 @@
 import { monitorPatterns } from './activity-patterns.js';
+import { shiftProgress, workCountdown } from './shift-progress.js';
 
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
@@ -262,7 +263,9 @@ function reviewDetails(row, employee = false) {
   </div>`).join('');
 }
 
+let lastProgressUpdate = 0;
 function agentDashboard(data) {
+  lastProgressUpdate = performance.now();
   const { current, user, today, officeSite } = data;
   const heading = landingHeading(user, current.status, Date.now());
   const needsWorkMode = !current.workMode && current.disposition !== 'leave';
@@ -349,7 +352,10 @@ function agentDashboard(data) {
         </div>
         ${breakAction ? '<div class="row actions">' + breakAction + '</div>' : ''}
       </div>
-      ${shiftActivity(current)}
+      <div class="shift-detail">
+        <div id="shift-progress">${shiftProgress(current)}</div>
+        ${shiftActivity(current)}
+      </div>
       <p class="subtle shift-note">Allow location access at login and logout. Office logouts outside the radius or without a location are flagged for review. Log out at 7:00 PM or later after completing 8 productive hours.</p>
     </section>
     ${current.flags.includes('Late login') ? `<section class="panel"><h2>Late login · ${time(current.start)}</h2>
@@ -914,7 +920,7 @@ function inactivityStatus(current) {
 }
 
 function breakNote(current) {
-  if (current.breakTimeCritical || current.breakMinutes > 60) return 'Over the 60 min limit';
+  if (current.shiftProgress?.allowanceMs < 0 || current.breakMinutes > 60) return 'Over the 60 min limit';
   return current.breakWarningDue || current.breakMinutes >= 50 ? '50 min reached · 60 min daily limit' : 'of 60 min';
 }
 
@@ -922,6 +928,11 @@ function updateShiftTimers(current) {
   const productive = document.querySelector('#productive');
   if (!productive) return;
   productive.textContent = duration(current.productiveMinutes);
+  const summary = document.querySelector('#shift-progress');
+  if (summary) {
+    lastProgressUpdate = performance.now();
+    summary.innerHTML = shiftProgress(current);
+  }
   const timeline = document.querySelector('.hero .shift-activity');
   if (timeline) {
     const template = document.createElement('template');
@@ -956,6 +967,12 @@ window.addEventListener('pagehide', () => {
   navigator.sendBeacon('/api/screen-inactivity', payload);
 });
 window.addEventListener('pageshow', syncScreenInactivity);
+setInterval(() => {
+  const left = document.querySelector('#work-left');
+  if (left && !document.hidden && view?.current?.shiftProgress) {
+    left.textContent = workCountdown(view.current, performance.now() - lastProgressUpdate);
+  }
+}, 1000);
 setInterval(syncScreenInactivity, 15_000);
 setInterval(async () => {
   if (polling || document.hidden) return;

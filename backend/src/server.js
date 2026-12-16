@@ -30,6 +30,7 @@ if (!store.read().users.length) {
 const assets = {
   '/': ['index.html', 'text/html'],
   '/src/app.js': ['src/app.js', 'text/javascript'],
+  '/src/shift-progress.js': ['src/shift-progress.js', 'text/javascript'],
   '/src/activity-patterns.js': ['src/activity-patterns.js', 'text/javascript'],
   '/src/styles.css': ['src/styles.css', 'text/css']
 };

@@ -88,7 +88,7 @@ export function recordScreenInactivity(record, idle, now, locked = false) {
   }
 }
 
-export function summarize(record, now) {
+export function summarize(record, now, { includeProgress = false } = {}) {
   const { day, start, end, breaks, disposition, approvals = [] } = record;
   const cutoff = attendanceCutoff(record, now);
   const breakMs = totalBreakMs(record, now);
@@ -123,7 +123,23 @@ export function summarize(record, now) {
     missedAttendance ? (flags.includes('Missed attendance') ? 'Missed attendance' : 'Excused') :
     start == null ? (disposition === 'working' ? 'Not started' : disposition ?? 'Not started') :
     day < dayOf(now) ? 'Incomplete' : breaks.some(item => item.end == null) ? 'On break' : 'Working';
-  return { ...record, status, flags, breakMinutes: minutes(breakMs), breakLimitExceeded,
+  const progress = {};
+  if (includeProgress) {
+    const remainingMs = Math.max(0, 480 * minute - productiveMs);
+    const earliest = at(day, '19:00');
+    const expected = Math.max(earliest, cutoff + remainingMs);
+    progress.shiftProgress = {
+      productiveMs, breakMs, inactivityMs, untrackedMs, remainingMs,
+      interrupted: gaps.at(-1)?.end === cutoff && record.screenTracking?.lastSeen < cutoff,
+      allowanceMs: dailyBreakLimitMs - breakMs,
+      expected: start == null || end != null ? null : expected,
+      afterHours: cutoff >= earliest,
+      onTime: start != null && start <= at(day, '10:10'),
+      ready: start != null && end == null && expected <= cutoff && status !== 'On break',
+      tracked: Boolean(record.screenTracking || record.screenInactivity?.length)
+    };
+  }
+  return { ...record, ...progress, status, flags, breakMinutes: minutes(breakMs), breakLimitExceeded,
     breakWarningDue: breakMs >= 50 * minute,
     inactivitySeconds: Math.floor(inactivityMs / 1000),
     trackingGaps: gaps, untrackedSeconds: Math.floor(untrackedMs / 1000),
