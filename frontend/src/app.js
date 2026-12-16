@@ -593,7 +593,8 @@ function managerCorrections(data) {
 
 function report(data) {
   const manager = data.user.role !== 'agent';
-  const ids = new Map([...data.agents, ...(data.formerAgents ?? [])].map(user => [user.id, user.name]));
+  const ids = new Map([...data.agents, ...(data.formerAgents ?? [])].map(user =>
+    [user.id, user.role === 'former-agent' ? user.name + ' (former account)' : user.name]));
   const rows = data.rows;
   return `<section class="panel"><h2>${manager ? 'Attendance report' : 'Attendance history'}</h2>
     ${manager ? `<div class="row actions"><button class="secondary" data-period="day">Today</button>
@@ -788,7 +789,7 @@ document.addEventListener('submit', async event => {
   const data = Object.fromEntries(new FormData(form, event.submitter ?? undefined));
   if (form.dataset.api === 'explain-activity') data.flaggedAt = Number(data.flaggedAt);
   if (form.dataset.api === 'remove-agent' && !confirm('Remove ' + data.id +
-    '? They will be signed out and cannot sign in or register again with this email. Past attendance will remain in reports.')) return;
+    '? They will be signed out. This email can be used for a new account. Past attendance will stay separate in reports.')) return;
   const buttons = [...form.querySelectorAll('button[type="submit"], button:not([type])')];
   buttons.forEach(button => { button.disabled = true; });
   try {
@@ -833,7 +834,7 @@ document.addEventListener('submit', async event => {
       if (form.dataset.api === 'explain-activity') message('Explanation saved for your manager.');
       if (form.dataset.api === 'work-mode') message('Work location saved for today.');
       if (form.dataset.api === 'approve-agent') message('Account approved. The agent can now sign in.');
-      if (form.dataset.api === 'remove-agent') message('Account removed. Past attendance is still available in Reports.');
+      if (form.dataset.api === 'remove-agent') message('Account removed. The email can be reused. Past attendance remains in Reports.');
       if (form.dataset.api === 'emergency-logout') message('Emergency logout request sent to Roopesh.');
       if (form.dataset.api === 'decide-emergency-logout') message('Emergency logout request ' + data.decision + '.');
       if (form.dataset.api === 'request-correction') message('Correction request sent to Roopesh.');

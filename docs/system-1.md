@@ -15,6 +15,8 @@ Open http://127.0.0.1:3000 and sign in as `manager` with that password. On later
 
 ## Use the portal
 
+- Removing an agent ends their sessions. The same work email can be used again through registration or manager account creation, including for accounts removed before this update. Self-registration still needs approval. Reports retain the former account separately, and the new account starts without prior attendance or policy acknowledgement.
+
 - New agents register with their `@sportsforlife.in` work email and a portal password. The request appears under **Pending registrations** on the admin dashboard. Roopesh confirms the address belongs to the agent before selecting **Approve**. The agent then signs in with their work email and portal password. Manager-created agents also use a work email and can sign in immediately.
 - Existing accounts and management reporting usernames continue to work. Sign-in ignores capitalization and extra spaces in existing usernames. Roopesh confirms ownership manually before approval. The Gmail provider can send an approval confirmation afterward.
 - New account passwords must contain at least 8 characters. Letters, numbers, and symbols are allowed.

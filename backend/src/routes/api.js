@@ -45,6 +45,22 @@ function normalizeUsername(value) {
   return typeof value === 'string' ? value.normalize('NFC').trim().replace(/ +/g, ' ').toLowerCase() : '';
 }
 
+// The email is also the attendance key. Move the former identity and its
+// records together in the creation transaction, including legacy removals.
+function archiveFormerAgent(data, former) {
+  const email = former.id;
+  former.id = email + '#former-' + randomBytes(12).toString('hex');
+  for (const [oldKey, record] of Object.entries(data.records)) {
+    if (record.id !== email) continue;
+    record.id = former.id;
+    data.records[key(former.id, record.day)] = record;
+    delete data.records[oldKey];
+  }
+  for (const [token, session] of Object.entries(data.sessions)) {
+    if (session.id === email) delete data.sessions[token];
+  }
+}
+
 function createAccount(store, { id: username, name, city, password }, role, registeredAt, adminMail) {
   const id = normalizeUsername(username);
   if (role === 'agent') {
@@ -60,6 +76,10 @@ function createAccount(store, { id: username, name, city, password }, role, regi
     typeof password === 'string' && password.length >= 8 && password.length <= 256,
     'Enter a name, city, and password of at least 8 characters.');
   return store.update(data => {
+    const existing = data.users.find(item => item.id === id);
+    if (role === 'agent' && existing?.role === 'former-agent' && existing.removedAt != null) {
+      archiveFormerAgent(data, existing);
+    }
     requireInput(!data.users.some(item => item.id === id),
       role === 'agent' ? 'That work email is already registered.' : 'That username is already registered.', 409);
     const account = { id, name: name.trim(), city, role, registeredAt, ...credentials(password) };
@@ -138,7 +158,8 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       for (const [id, entry] of Object.entries(data.sessions)) {
         if (entry.expires <= now || id === token) delete data.sessions[id];
       }
-      requireInput(data.users.some(item => item.id === account.id && !item.removedAt), 'Account unavailable.', 401);
+      requireInput(data.users.some(item => item.id === account.id && !item.removedAt &&
+        item.hash === account.hash && !pendingApproval(item)), 'Account unavailable.', 401);
       const device = typeof input.device === 'string' && /^[a-f0-9-]{36}$/i.test(input.device) ? input.device : undefined;
       const others = Object.values(data.sessions).filter(entry => entry.id === account.id);
       if (adminMail && account.role === 'agent' && device && others.some(entry => entry.device !== device) &&
@@ -150,6 +171,14 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     return json(res, safeUser(account));
   }
   requireInput(user, 'Sign in to continue.', 401);
+  if (post && user.role === 'agent') {
+    // A removal can revoke the session while this request waits for the database lock.
+    const source = store;
+    store = { ...source, update: change => source.update(data => {
+      requireInput(data.sessions[token]?.id === user.id, 'Sign in to continue.', 401);
+      return change(data);
+    }) };
+  }
   if (post && route === '/api/sign-out') {
     await store.update(data => { delete data.sessions[token]; });
     res.setHeader('Set-Cookie', 'system1=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
