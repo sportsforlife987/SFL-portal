@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compareDevices, distanceStatus } from '../src/services/device-distance.js';
+import { summarize } from '../src/services/attendance.js';
+import { at } from '../src/utils/time.js';
 
 test('manager timer requires fresh readings and a confirmed five-minute interval', () => {
   const pair = { secret: 'private', fix: { at: 300000 }, phoneAt: 300000,
@@ -21,6 +23,25 @@ function setup() {
   }
   return { sample, shift };
 }
+test('the daily total includes full qualifying intervals only and leaves productive time unchanged', () => {
+  const { shift, sample } = setup();
+  shift.day = '2026-12-17';
+  shift.start = at(shift.day, '10:00');
+  const read = (seconds, metres) => sample(shift.start + seconds * 1000, metres);
+  const summary = seconds => summarize(shift, shift.start + seconds * 1000);
+  for (let t = 0; t <= 240; t += 20) read(t);
+  read(260, 5);
+  assert.equal(summary(260).distanceAwaySeconds, 0);
+  for (let t = 300; t <= 720; t += 20) read(t);
+  read(740, 5);
+  assert.equal(summary(800).distanceAwaySeconds, 420);
+  for (let t = 900; t <= 1200; t += 20) read(t);
+  assert.equal(summary(1500).distanceAwaySeconds, 720);
+  assert.equal(summary(1500).productiveMinutes, 25);
+  assert.equal(shift.distanceReviews.length, 2);
+  shift.breaks.push({ start: shift.start + 360000, end: shift.start + 420000 });
+  assert.equal(summary(1500).distanceAwaySeconds, 660);
+});
 test('five continuous minutes produce one review, with no positions recorded', () => {
   const { shift, sample } = setup();
   for (let t = 0; t < 300000; t += 20000) sample(t);

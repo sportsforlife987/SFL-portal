@@ -92,7 +92,7 @@ async function handler(request) {
       }
     };
     const operation = api(req, res, url, store, mail, checkNetwork, { secureCookies: true });
-    if (mail && req.method === 'POST') {
+    if (mail && req.method === 'POST' && !['/api/phone-distance', '/api/device-distance', '/api/register-device'].includes(url.pathname)) {
       waitUntil(operation.then(() => deliverMail(store, 2)).catch(error => console.error('Mail task failed.', error.code)));
     }
     await operation;

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { compareDevices, distanceStatus } from '../services/device-distance.js';
+import { distanceStatus } from '../services/device-distance.js';
+import { browserKey, isRegistered, deviceState, setupDevice, claimPhone, phoneUpdate } from '../services/device-registration.js';
 import { credentials, matches } from '../models/store.js';
 import { at, dayOf, validDay } from '../utils/time.js';
 import { breakTypes, changeStatus, recordScreenTracking, summarize } from '../services/attendance.js';
@@ -177,43 +178,15 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     const pairing = input.action === 'pair';
     const secret = pairing ? input.code : input.secret;
     requireInput(typeof secret === 'string' && (pairing ? /^[a-f0-9]{12}$/ : /^[a-f0-9]{64}$/).test(secret), 'Invalid pairing.', 401);
-    const lookup = data => Object.values(data.sessions).find(s => s.expires > now &&
-      s.distance?.day === today && (pairing ? s.distance.code === secret && s.distance.until > now :
-        s.distance.secret === secret));
-    requireInput(lookup(state), 'Pair again from your laptop.', 401);
-    return json(res, await store.update(data => {
-      const laptop = lookup(data);
-      const pair = laptop?.distance;
-      const record = pair?.test ?? (laptop && data.records[key(laptop.id, today)]);
-      if (pair?.test && now >= pair.test.start + 30 * 60000) {
-        delete laptop.distance;
-        return { stopped: true };
-      }
-      requireInput(pair && record?.start != null && record.end == null &&
-        !record.breaks.some(b => b.end == null), 'Distance check ended.', 409);
-      if (pairing) {
-        delete pair.code;
-        pair.secret = randomBytes(32).toString('hex');
-        return { secret: pair.secret };
-      }
-      if (input.action === 'stop') {
-        delete laptop.distance;
-        return {};
-      }
-      if (now - pair.fix.at > 120000) {
-        delete laptop.distance;
-        return { stopped: true };
-      }
-      const point = shiftLocation(input.location);
-      requireInput(Number.isFinite(input.at) && input.at > (pair.phoneAt ?? 0) &&
-        Math.abs(now - input.at) <= 30000, 'Fresh reading required.');
-      if (input.at - pair.phoneAt > 45000) delete pair.separation;
-      pair.phoneAt = input.at;
-      pair.status = compareDevices(pair, point, now, record);
-      if (pair.test) pair.phoneAccuracy = Math.ceil(point.accuracy);
-      return { status: pair.status };
-    }));
+    if (pairing) {
+      requireInput(input.automatic === true, 'Install SFL Shift to register this phone.', 409);
+      return json(res, await store.update(data => claimPhone(data, secret, now)));
+    }
+    const update = data => phoneUpdate(data, input, today, now, shiftLocation, shiftDistanceEnabled);
+    if (input.action === 'status') return json(res, update(state));
+    return json(res, await store.update(update));
   }
+  const browser = browserKey(req);
   requireInput(user, 'Sign in to continue.', 401);
   if (post && user.role === 'agent') {
     // A removal can revoke the session while this request waits for the database lock.
@@ -262,15 +235,18 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       s.distance?.day === today && !s.distance.test).map(s => [s.id, s.distance]));
     return json(res, {
       user: safeUser(user), today, trial: state.trial, current: currentSummary, rows, officeSite, shiftDistanceEnabled,
+      devices: deviceState(user, browser),
       agents: agents.map(safeUser),
       formerAgents: teamAccess ? state.users.filter(item => item.removedAt && rows.some(row => row.id === item.id)).map(safeUser) : [],
       liveAgents: user.role === 'manager' ? agents.map(({ id, name, city }) => {
         const record = state.records[key(id, today)] ?? newRecord(id, today);
-        const { status, workMode, productiveMinutes, inactivityActive, loginLocation, logoutLocation, flags } = summarize(record, now);
+        const { status, workMode, productiveMinutes, inactivityActive, loginLocation, logoutLocation, flags,
+          distanceAwaySeconds } = summarize(record, now);
         return { id, name, city, productiveMinutes, status: inactivityActive ? 'Screen inactivity' : status, workMode,
           timing: flags.filter(flag => ['Late login', 'Early logout'].includes(flag)),
           activityReviews: record.activityReviews,
           distanceReviews: record.distanceReviews,
+          distanceAwaySeconds,
           phoneDistance: status === 'Working' ? distanceStatus(pairs.get(id), now) : undefined,
           lateReason: record.lateReason, end: record.end, logoutLocation: workMode === 'office' ? logoutLocation : undefined,
           start: record.start, loginLocation: workMode === 'office' ? loginLocation : undefined,
@@ -290,6 +266,13 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
   }
   requireInput(post, 'Endpoint unavailable.', 404);
   const input = await body(req);
+  if (route === '/api/register-device') {
+    const result = await store.update(data => {
+      requireInput(data.sessions[token]?.id === user.id, 'Sign in again.', 401);
+      return setupDevice(data, user.id, browser, res, secureCookies, now, input);
+    });
+    return json(res, result, result.error ? 403 : 200);
+  }
   if (route === '/api/device-distance' && (user.role === 'agent' || input.test === true || input.action === 'stop')) {
     return json(res, await store.update(data => {
       const self = data.sessions[token];
@@ -300,25 +283,27 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       }
       const shift = data.records[key(user.id, today)];
       const testing = input.test === true;
+      requireInput(isRegistered(data.users.find(u => u.id === user.id), browser), 'Register this laptop and phone first.', 403);
       requireInput(testing || shiftDistanceEnabled, 'Shift distance checks are disabled.', 403);
       requireInput(input.day === today && (testing || (shift?.start != null && shift.end == null &&
         !shift.breaks.some(b => b.end == null))), 'Start a working shift first.', 409);
       const point = shiftLocation(input.location);
       requireInput(Number.isFinite(input.at) && Math.abs(now - input.at) <= 30000, 'Fresh reading required.');
-      if (input.action === 'start') {
+      if (input.action === 'start' && !(self.distance?.auto && self.distance.day === today &&
+          self.distance.browser === browser && !testing && !self.distance.test)) {
         for (const s of Object.values(data.sessions)) if (s.id === user.id) delete s.distance;
-        self.distance = { day: today, code: randomBytes(6).toString('hex'), until: now + 120000 };
+        self.distance = { day: today, auto: true, browser };
         if (testing) self.distance.test = { start: now, breaks: [] };
       }
       const pair = self.distance;
-      requireInput(pair?.day === today && (pair.secret || pair.until > now), 'Start pairing again.', 409);
+      requireInput(pair?.day === today && pair.auto && pair.browser === browser, 'Resume distance checks.', 409);
       requireInput(Boolean(pair.test) === testing && (!testing || now < pair.test.start + 30 * 60000),
         'Test ended. Pair again to start another test.', 409);
       requireInput(!pair.fix || input.at > pair.fix.at, 'Fresh reading required.');
       if (pair.fix && input.at - pair.fix.at > 45000) delete pair.separation;
       pair.fix = { ...point, at: input.at };
       const fresh = pair.phoneAt >= now - 45000;
-      return { code: pair.code, status: fresh ? pair.status : 'Waiting for phone location',
+      return { status: fresh ? pair.status : 'Waiting for SFL Shift on your phone',
         ...(testing && fresh ? { phoneAccuracy: pair.phoneAccuracy, lastReading: pair.phoneAt,
           seconds: pair.separation ? Math.floor((pair.separation.last - pair.separation.start) / 1000) : 0 } : {}) };
     }));
@@ -491,6 +476,8 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       agent.role = 'former-agent';
       agent.removedAt = now;
       agent.removedBy = user.id;
+      delete agent.devices;
+      delete agent.pendingDevices;
       delete agent.hash;
       delete agent.salt;
       for (const [id, entry] of Object.entries(data.sessions)) {

@@ -48,14 +48,18 @@ test('portal workflow from registration through shift, tracking, approval, corre
   assert.equal(managerAccount.role, 'manager');
   assert.equal((await call('dashboard', undefined, manager)).data.pendingAgents[0].id, agent);
   await call('approve-agent', { id: agent }, manager);
-  const { cookie } = await signIn(agent);
+  let { cookie } = await signIn(agent);
   const { cookie: management } = await signIn('management');
   const beforeTest = store.read().records;
   const pilot = { day, test: true, location: { ...agentLocation, accuracy: 3 } };
   const initial = now;
-  const laptop = action => call('device-distance', { ...pilot, action, at: now }, manager);
-  const first = await laptop('start');
-  const paired = await call('phone-distance', { action: 'pair', code: first.data.code });
+  store.update(data => { data.registrationVerifier = credentials('fixture-setup'); });
+  const register = { action: 'register', consent: 'yes', pin: 'fixture-setup' };
+  const pair = code => ({ action: 'pair', automatic: true, code });
+  const managerPair = await call('register-device', register, manager);
+  const laptop = action => call('device-distance', { ...pilot, action, at: now }, manager + '; ' + managerPair.cookie);
+  const paired = await call('phone-distance', pair(managerPair.data.code));
+  await laptop('start');
   for (let seconds = 0; seconds <= 300; seconds += 20) {
     now = initial + seconds * 1000;
     if (seconds) await laptop('update');
@@ -68,7 +72,7 @@ test('portal workflow from registration through shift, tracking, approval, corre
   assert.match(readingTest.data.status, /Time away/);
   assert.deepEqual(store.read().records, beforeTest);
   now = initial + 1800000;
-  assert.equal((await call('phone-distance', { secret: paired.data.secret })).data.stopped, true);
+  assert.equal((await call('phone-distance', { secret: paired.data.secret, action: 'status' })).data.active, false);
   now = initial;
   await call('approve-agent', { id: agent }, management, 403);
   await call('acknowledge', {}, cookie);
@@ -76,17 +80,37 @@ test('portal workflow from registration through shift, tracking, approval, corre
   await call('attendance', { action: 'login', location: agentLocation }, cookie);
   const startPair = { action: 'start', day, location: agentLocation, at: now };
   await call('device-distance', startPair, manager, 404);
-  const { data: { code } } = await call('device-distance', startPair, cookie);
-  const { data: { secret } } = await call('phone-distance', { action: 'pair', code });
-  await call('phone-distance', { action: 'pair', code }, undefined, 401);
+  await call('device-distance', startPair, cookie, 403);
+  await call('register-device', { ...register, pin: 'invalid' }, cookie, 403);
+  const binding = await call('register-device', register, cookie);
+  const { data: { secret } } = await call('phone-distance', pair(binding.data.code));
+  await call('phone-distance', pair(binding.data.code), undefined, 401);
+  await call('device-distance', startPair, cookie, 403);
+  cookie += '; ' + binding.cookie;
+  await call('device-distance', startPair, cookie);
+  const rotation = { action: 'rotate', pin: register.pin, next: 'next-fixture', confirm: 'next-fixture' };
+  const unused = await call('register-device', register, management);
+  await call('register-device', rotation, cookie, 403);
+  await call('register-device', rotation, manager);
+  await call('phone-distance', pair(unused.data.code), undefined, 401);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    await call('register-device', { ...register, pin: 'invalid' }, management, 403);
+  }
+  await call('register-device', { ...register, pin: rotation.next }, management, 429);
+  await call('register-device', register, cookie, 403);
+  assert.equal((await call('phone-distance', { action: 'status', secret })).data.active, true);
   const reading = { secret, at: now, location: agentLocation };
   await call('phone-distance', reading);
   await call('phone-distance', reading, undefined, 400);
   await call('device-distance', { action: 'stop' }, cookie);
+  assert.equal((await call('phone-distance', reading)).data.active, false);
+  const replacementDevice = await call('register-device', { ...register, pin: rotation.next }, cookie);
+  const newPhone = await call('phone-distance', pair(replacementDevice.data.code));
+  const phoneStatus = async () => (await call('phone-distance', { action: 'status', secret: newPhone.data.secret })).data.active;
   await call('phone-distance', reading, undefined, 401);
   const live = (await call('dashboard?from=2026-11-01&to=2026-11-30', undefined, manager)).data;
   assert.deepEqual(live.liveAgents, [
-    { id: agent, name: 'Fixture agent', city: 'Mumbai', status: 'Working', workMode: 'home', start: now, timing: [], productiveMinutes: 0 }
+    { id: agent, name: 'Fixture agent', city: 'Mumbai', status: 'Working', workMode: 'home', start: now, timing: [], productiveMinutes: 0, distanceAwaySeconds: 0 }
   ]);
   assert.deepEqual((await call('dashboard', undefined, cookie)).data.liveAgents, []);
   await call('late-reason', { day, reason: 'On time' }, cookie, 409);
@@ -120,11 +144,16 @@ test('portal workflow from registration through shift, tracking, approval, corre
   assert.equal((await call('dashboard', undefined, management)).data.rows[0].activityReviews, undefined);
 
   now = at(day, '11:00');
+  await call('device-distance', { ...startPair, at: now }, cookie);
+  assert.equal(await phoneStatus(), true);
   await call('attendance', { action: 'break-start', type: 'beforeLunch' }, cookie);
+  assert.equal(await phoneStatus(), false);
   await call('activity-pattern', pulse, cookie, 409);
   assert.equal((await call('dashboard', undefined, manager)).data.liveAgents[0].status, 'On break');
   now = at(day, '11:10');
   await call('attendance', { action: 'break-end' }, cookie);
+  await call('device-distance', { ...startPair, at: now }, cookie);
+  assert.equal(await phoneStatus(), true);
   const tabId = '12345678-1234-1234-1234-123456789abc';
   const tracking = state => call('screen-inactivity', { day, state, tabId }, cookie);
   await tracking('active');
@@ -144,7 +173,12 @@ test('portal workflow from registration through shift, tracking, approval, corre
   await call('emergency-logout', { day, reason: 'Fixture emergency' }, cookie);
   assert.equal((await call('dashboard', undefined, manager)).data.emergencyLogoutRequests.length, 1);
   await call('decide-emergency-logout', { id: agent, day, decision: 'approved' }, manager);
+  await call('device-distance', { ...startPair, at: now }, cookie);
+  assert.equal(await phoneStatus(), true);
   await call('attendance', { action: 'logout', location: agentLocation }, cookie);
+  assert.equal(await phoneStatus(), false);
+  const sameBrowser = (await signIn(agent)).cookie + '; ' + binding.cookie;
+  assert.equal((await call('dashboard', undefined, sameBrowser)).data.devices.here, true);
   assert.equal((await call('dashboard', undefined, manager)).data.liveAgents[0].status, 'Logged out');
   now = at(day, '16:15');
   await call('request-correction', {

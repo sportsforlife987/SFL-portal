@@ -2,7 +2,7 @@ import { distanceMetres } from './location-labels.js';
 
 export function distanceStatus(pair, now) {
   if (!pair || pair.test) return;
-  if (!pair.secret) return pair.until > now ? { label: 'Pairing' } : undefined;
+  if (!pair.auto && !pair.secret) return;
   const expires = Math.min(pair.fix.at, pair.phoneAt ?? 0) + 45000;
   if (now >= expires) return { label: 'No recent reading' };
   const run = pair.separation;

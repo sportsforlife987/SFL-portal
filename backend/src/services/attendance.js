@@ -96,6 +96,8 @@ export function summarize(record, now, { includeProgress = false } = {}) {
   const breakLimitExceeded = breakMs > dailyBreakLimitMs;
   const gaps = trackingGaps(record, now);
   const untrackedMs = timeOutsideManualBreaks(record, gaps, cutoff);
+  // Count only confirmed intervals through the last reading, never through the current clock.
+  const distanceAwayMs = timeOutsideManualBreaks(record, record.distanceReviews ?? [], cutoff);
   const productiveMs = start == null ? 0 : cutoff - start - breakMs - inactivityMs - untrackedMs;
   const lastIdle = record.screenInactivity?.at(-1);
   const flags = [];
@@ -140,6 +142,7 @@ export function summarize(record, now, { includeProgress = false } = {}) {
     };
   }
   return { ...record, ...progress, status, flags, breakMinutes: minutes(breakMs), breakLimitExceeded,
+    distanceAwaySeconds: Math.floor(distanceAwayMs / 1000),
     breakWarningDue: breakMs >= 50 * minute,
     inactivitySeconds: Math.floor(inactivityMs / 1000),
     trackingGaps: gaps, untrackedSeconds: Math.floor(untrackedMs / 1000),

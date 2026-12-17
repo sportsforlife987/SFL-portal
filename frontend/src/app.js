@@ -80,6 +80,17 @@ const option = (value, label = value) => '<option value="' + esc(value) + '">' +
 let range = {};
 let view;
 let distanceRun;
+let pausedShift;
+function startDistance() {
+  if (distanceRun) return;
+  distanceRun = { day: view.today, text: 'Getting laptop location…' };
+  distanceRun.timer = setInterval(laptopCheck, 20000, distanceRun);
+  const toggle = document.querySelector('#distance-toggle');
+  if (toggle) toggle.textContent = 'Stop sharing';
+  const label = document.querySelector('#distance-state');
+  if (label) label.textContent = distanceRun.text;
+  void laptopCheck(distanceRun);
+}
 const distanceTest = new URLSearchParams(location.search).has('distance-test');
 function stopDistance() {
   if (!distanceRun) return;
@@ -102,7 +113,7 @@ async function laptopCheck(run) {
     const result = await request('device-distance', { action: run.started ? 'update' : 'start',
       day: run.day, location, at: location.timestamp, test: distanceTest });
     run.started = true;
-    run.text = result.code ? 'Enter ' + result.code + ' on your phone within 2 minutes.' : result.status;
+    run.text = result.status;
     if (distanceTest && result.lastReading) {
       run.text += ' · Last phone reading ' + new Date(result.lastReading).toLocaleTimeString() +
         ' · Accuracy: phone ±' + result.phoneAccuracy + ' m, laptop ±' + Math.ceil(location.accuracy) +
@@ -110,13 +121,14 @@ async function laptopCheck(run) {
     }
   } catch (error) {
     run.text = error.message;
-    if (run === distanceRun && (!run.started || error.status === 409 || error.status === 401)) stopDistance();
+    if (run === distanceRun && (!run.started || [401,403,409].includes(error.status))) stopDistance();
   } finally {
     run.busy = false;
     const output = document.querySelector('#distance-state');
     if (output && (!distanceRun || run === distanceRun)) {
       output.textContent = run.text;
-      document.querySelector('#distance-toggle').textContent = distanceRun ? 'Stop sharing' : 'Pair phone';
+      const toggle = document.querySelector('#distance-toggle');
+      if (toggle) toggle.textContent = distanceRun ? 'Stop sharing' : distanceTest ? 'Start test' : 'Resume sharing';
     }
   }
 }
@@ -330,7 +342,7 @@ let lastProgressUpdate = 0;
 function agentDashboard(data) {
   lastProgressUpdate = performance.now();
   const { current, user, today, officeSite } = data;
-  if (current.status !== 'Working' || distanceRun?.day !== today) stopDistance();
+  if (current.status !== 'Working' || distanceRun?.day !== today || !data.devices?.here) stopDistance();
   const heading = landingHeading(user, current.status, Date.now());
   const needsWorkMode = !current.workMode && current.disposition !== 'leave';
   let shiftAction = '';
@@ -431,10 +443,11 @@ function agentDashboard(data) {
     <section class="panel"><h2>Activity review</h2>
       <p class="subtle">While you work in this tab, 15 minutes of held keys or repetitive pointer activity can alert the admins. This does not reduce your hours. The detector ignores text fields and never records keys, typed content or screenshots.</p>
       ${data.shiftDistanceEnabled && current.status === 'Working' ? `<section class="panel"><h2>Phone distance check</h2>
-        <p>Pair SFL Companion to share location during work, including when your phone is locked. Keep this laptop tab visible. Your manager sees the distance status, timer and review times after 5 minutes beyond 15 m. Breaks and logout end pairing.</p>
-        <button type="button" class="secondary" id="distance-toggle">${distanceRun ? 'Stop sharing' : 'Pair phone'}</button>
+        ${data.devices?.here ? `<p>Automatic checks pause during breaks and after logout. Keep this tab visible and SFL Shift enabled on your phone.</p>
+        <button type="button" class="secondary" id="distance-toggle">${distanceRun ? 'Stop sharing' : 'Resume sharing'}</button>` :
+        '<p>To enable automatic checks, open the account menu and choose Register devices.</p>'}
         <p role="status" id="distance-state">${esc(distanceRun?.text || '')}</p></section>` : ''}
-      <div id="pattern-reviews" aria-live="polite">${reviewDetails(current, true)}</div>
+      <div id="pattern-reviews" aria-live="polite">${agentReviews(current)}</div>
     </section>
     ${user.acknowledgedAt ? '' : `<section class="panel"><h2>Policy acknowledgement</h2>
     <form class="stack" data-api="acknowledge"><label class="check"><input type="checkbox" required>
@@ -474,18 +487,27 @@ function officeNetworkLabel(status) {
   return '';
 }
 
+function agentReviews(current) {
+  const total = current.distanceAwaySeconds ? '<p><strong>Distance away today · ' +
+    distanceDuration(current.distanceAwaySeconds) + '</strong></p>' : '';
+  return total + reviewDetails(current, true);
+}
 function distanceClock(start) {
-  const seconds = Math.max(0, Math.floor((Date.now() - start) / 1000));
+  return distanceDuration(Math.max(0, Math.floor((Date.now() - start) / 1000)));
+}
+function distanceDuration(seconds = 0) {
   return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
     .map(n => String(n).padStart(2, '0')).join(':');
 }
 function distanceCell(agent) {
   const state = agent.phoneDistance;
-  if (!state) return '<small>' + (agent.status === 'Working' ? 'Not paired' : '—') + '</small>';
+  const total = agent.distanceAwaySeconds || state ?
+    '<small>Today · ' + distanceDuration(agent.distanceAwaySeconds) + '</small>' : '';
+  if (!state) return ((agent.status === 'Working' ? '<div>Not paired</div>' : '') + total) || '—';
   return `<div data-distance-expiry="${state.expires ?? ''}">
     <span class="${state.label === 'Time away' ? 'attendance-alert' : ''}">${esc(state.label)}</span>
     ${state.start != null ? `<br><strong data-distance-start="${state.start}">${distanceClock(state.start)}</strong>` : ''}
-    </div>`;
+    </div>${total}`;
 }
 function liveAttendance(agents, officeSite) {
   const order = ['Working', 'Screen inactivity', 'On break', 'Not started', 'Logged out', 'off', 'leave'];
@@ -681,7 +703,7 @@ function report(data, inDialog = false) {
     <table><thead><tr><th scope="col">Date</th>${manager ? '<th scope="col">Agent</th>' : ''}
     <th scope="col">Status</th><th scope="col">Work location</th><th scope="col">Login</th><th scope="col">Login location</th>
     <th scope="col">Logout</th><th scope="col">Logout location</th>
-    <th scope="col">Productive</th><th scope="col">Breaks</th><th scope="col">Review</th></tr></thead>
+    <th scope="col">Productive</th><th scope="col">Distance away</th><th scope="col">Breaks</th><th scope="col">Review</th></tr></thead>
     <tbody>${rows.map(row => {
       const lateForShift = data.user.role === 'manager' && row.flags.includes('Late login');
       const reviewFlags = lateForShift ? row.flags.filter(flag => flag !== 'Late login') : row.flags;
@@ -692,6 +714,7 @@ function report(data, inDialog = false) {
       <td>${locationLabel(row.loginLocation, row.start, row.workMode, data.officeSite)}${officeNetworkLabel(row.officeNetwork)}</td>
       <td>${time(row.end)}${row.flags.includes('Early logout') ? '<br><span class="attendance-alert">Early logout</span>' : ''}</td><td>${locationLabel(row.logoutLocation, row.end, row.workMode, data.officeSite)}</td>
       <td>${row.disposition === 'leave' ? 'Excluded' : duration(row.productiveMinutes)}</td>
+      <td>${row.distanceAwaySeconds ? distanceDuration(row.distanceAwaySeconds) : '—'}</td>
       <td>${row.breaks.length} · ${duration(row.breakMinutes)}${data.user.role === 'manager' && row.breakLimitExceeded ?
         '<br><span class="attendance-alert">Break limit exceeded</span>' : ''}${row.breaks.length ? `<details><summary>Times</summary>
         ${row.breaks.map(item => '<div>' + esc(breakNames[item.type]) + ' · ' + time(item.start) + '–' + time(item.end) + '</div>').join('')}</details>` : ''}
@@ -750,12 +773,34 @@ function correctionPanel({ current, today, correctionRequests }) {
   </form>`;
 }
 
+function deviceSetup(data) {
+  const devices = data.devices ?? {};
+  return `<form class="stack" data-api="register-device">
+    <p>${devices.here ? 'This browser is registered.' : devices.registered ? 'A different browser is registered.' : 'Set up SFL Shift on your Android phone.'}
+      ${devices.registered ? 'Completing a new pairing disconnects the previous pair.' : ''}</p>
+    <input type="hidden" name="action" value="register">
+    <label>Registration code<input name="pin" type="password" autocomplete="off" maxlength="128" required></label>
+    <label class="check"><input type="checkbox" name="consent" value="yes" required>
+      I agree to automatic phone and laptop location checks during working shifts, including when my phone is locked. My manager sees distance status and time away. I can stop sharing.</label>
+    <button>Get one-time pairing code</button>
+  </form>`;
+}
+
 function accountSettings(user) {
   return `<div class="stack"><div><strong>${esc(user.name)}</strong><br>${esc(user.id)}
     <br><small>${esc([user.city, user.role].filter(Boolean).join(' · '))}</small></div>
     <label>Theme on this device<select id="theme-choice">
       <option value="system">Use device setting</option><option value="light">Light</option><option value="dark">Dark</option>
-    </select></label></div>`;
+    </select></label>
+    ${user.id === 'manager' && user.role === 'manager' ? `<details><summary>Change device registration code</summary>
+      <form class="stack" data-api="register-device">
+        <input type="hidden" name="action" value="rotate">
+        <label>Current code<input type="password" name="pin" autocomplete="off" maxlength="128" required></label>
+        <label>New code<input type="password" name="next" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+        <label>Confirm new code<input type="password" name="confirm" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+        <small>Existing devices stay connected. Unused pairing codes expire immediately.</small>
+        <button>Change registration code</button>
+      </form></details>` : ''}</div>`;
 }
 
 function closeAccount() {
@@ -768,7 +813,7 @@ account.addEventListener('click', event => {
   const page = button.dataset.panel;
   closeAccount();
   if (!page) return;
-  if (view.user.role === 'manager' && page !== 'settings') {
+  if (view.user.role === 'manager' && ['history','correction'].includes(page)) {
     selectManagerTab(document.querySelector('#manager-tab-' + (page === 'history' ? 'reports' : 'corrections')));
     return;
   }
@@ -782,7 +827,8 @@ account.addEventListener('click', event => {
   if (page === 'settings') {
     content.innerHTML = accountSettings(view.user);
     content.querySelector('select').value = themePreference || 'system';
-  } else if (page === 'location') content.innerHTML = locationOptions(view);
+  } else if (page === 'devices') content.innerHTML = deviceSetup(view);
+  else if (page === 'location') content.innerHTML = locationOptions(view);
   else if (page === 'correction') content.innerHTML = correctionPanel(view);
   else content.innerHTML = report(view, true);
   panel.showModal();
@@ -809,10 +855,10 @@ async function load() {
     if (distanceTest) {
       app.innerHTML = `<section class="panel sign-in stack">
         <h1>Phone distance test</h1>
-        <p>Test for up to 30 minutes without changing attendance. Pairing replaces any current distance check.</p>
-        <p>Allow location on this laptop and keep this tab visible. Enter the code in SFL Companion, allow background location, then lock your phone.</p>
-        <button type="button" id="distance-toggle">Pair phone</button>
-        <p role="status" id="distance-state">Ready to pair</p>
+        <p>Test for up to 30 minutes without changing attendance. This replaces an active distance check.</p>
+        <p>Use Register devices in the account menu first. Keep this tab visible, enable SFL Shift, then lock your phone.</p>
+        <button type="button" id="distance-toggle">Start test</button>
+        <p role="status" id="distance-state">Ready to test</p>
         <small>Readings must show more than 15 metres of separation for 300 seconds after allowing for location accuracy.</small>
         <a href="/">Return to attendance</a></section>`;
       return;
@@ -829,6 +875,8 @@ async function load() {
     if (emergencyOpen) app.querySelector('#emergency-logout')?.setAttribute('open', '');
     if (gapsOpen) app.querySelector('#tracking-gaps')?.setAttribute('open', '');
     if (view.user.role === 'agent') {
+      if (view.shiftDistanceEnabled && view.devices?.here && view.current.status === 'Working' &&
+          pausedShift !== view.current.start) startDistance();
       void startScreenInactivity();
       void syncScreenInactivity();
     }
@@ -889,7 +937,7 @@ async function exportReport(period) {
   const dates = reportRange(period);
   const data = await request('dashboard?' + new URLSearchParams(dates));
   const values = [['Agent ID', 'Agent', 'City', 'From', 'Through', 'Productive minutes', 'Screen inactivity minutes',
-    'Untracked minutes',
+    'Untracked minutes', 'Distance away minutes',
     'Missed shifts', 'Approved exceptions', 'Actions taken']];
   const rowsByAgent = new Map();
   for (const row of data.rows) {
@@ -909,6 +957,7 @@ async function exportReport(period) {
       rows.reduce((total, row) => total + (row.end == null ? 0 : row.productiveMinutes ?? 0), 0),
       Math.floor(rows.reduce((total, row) => total + (row.inactivitySeconds ?? 0), 0) / 60),
       Math.floor(rows.reduce((total, row) => total + (row.untrackedSeconds ?? 0), 0) / 60),
+      Math.floor(rows.reduce((total, row) => total + (row.distanceAwaySeconds ?? 0), 0) / 60),
       rows.filter(row => row.flags.includes('Missed attendance')).length,
       approvals.join('\n'), actions.join('\n')]);
   }
@@ -945,15 +994,13 @@ document.addEventListener('click', async event => {
   }
   if (event.target.id === 'distance-toggle') {
     if (distanceRun) {
+      pausedShift = view.current.start;
       stopDistance();
-      event.target.textContent = 'Pair phone';
+      event.target.textContent = distanceTest ? 'Start test' : 'Resume sharing';
       document.querySelector('#distance-state').textContent = 'Stopped';
     } else {
-      event.target.textContent = 'Stop sharing';
-      document.querySelector('#distance-state').textContent = 'Getting laptop location…';
-      distanceRun = { day: view.today };
-      distanceRun.timer = setInterval(laptopCheck, 20000, distanceRun);
-      void laptopCheck(distanceRun);
+      pausedShift = undefined;
+      startDistance();
     }
     return;
   }
@@ -1016,6 +1063,21 @@ document.addEventListener('submit', async event => {
         })).filter(item => item.start || item.end).sort((a, b) => a.start.localeCompare(b.start));
       }
       const result = await request(form.dataset.api, data);
+      if (form.dataset.api === 'register-device') {
+        if (!form.isConnected || !panel.open) return;
+        if (result.code) {
+          content.innerHTML = `<p>Enter this one-time code in SFL Shift within 10 minutes.</p>
+            <h2>${esc(result.code)}</h2><p>Keep the registration code private. Only the one-time code goes on the phone.</p>
+            <button type="button" id="device-ready">I’ve paired my phone</button>`;
+          document.querySelector('#device-ready').onclick = async () => {
+            panel.close();
+            await load();
+            message(view?.devices?.here ? 'This browser is registered.' : 'Pairing not confirmed yet.');
+          };
+          return;
+        }
+        message('Registration code changed. Existing devices remain paired.');
+      }
       if (panel.contains(form)) panel.close();
       if (form.dataset.api === 'register') {
         signIn(result.id, 'Registration submitted. You can sign in once an admin approves your account.');
@@ -1041,6 +1103,7 @@ document.addEventListener('submit', async event => {
     }
     await load();
   } catch (error) {
+    if (form.dataset.api === 'register-device') form.reset();
     if (panel.open && panel.contains(form)) panelError.textContent = error.message;
     else message(error.message);
   }
@@ -1101,13 +1164,13 @@ async function refreshDashboard() {
     if (data.today !== view.today || data.current.status !== view.current.status ||
       data.current.emergencyLogout?.status !== view.current.emergencyLogout?.status ||
       data.current.correctionRequest?.status !== view.current.correctionRequest?.status ||
-      data.current.workMode !== view.current.workMode) return await load();
+      data.current.workMode !== view.current.workMode || data.devices?.here !== view.devices?.here) return await load();
     const reviews = document.querySelector('#pattern-reviews');
     if (reviews && (JSON.stringify(data.current.activityReviews) !== JSON.stringify(view.current.activityReviews) ||
       JSON.stringify(data.current.distanceReviews) !== JSON.stringify(view.current.distanceReviews))) {
       const drafts = new Map([...reviews.querySelectorAll('form')].map(form =>
         [form.elements.flaggedAt.value, form.elements.reason.value]));
-      reviews.innerHTML = reviewDetails(data.current, true);
+      reviews.innerHTML = agentReviews(data.current);
       for (const form of reviews.querySelectorAll('form')) form.elements.reason.value = drafts.get(form.elements.flaggedAt.value) ?? '';
     }
     view.current = data.current;
