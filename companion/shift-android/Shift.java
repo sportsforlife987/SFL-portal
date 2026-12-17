@@ -22,7 +22,7 @@ public class Shift extends Activity {
   static volatile String status="";
   static final ExecutorService io=Executors.newSingleThreadExecutor();
   final Handler ui=new Handler(Looper.getMainLooper());
-  EditText code;
+  EditText account, code;
   TextView info;
   Button action, forget;
   boolean pending;
@@ -44,8 +44,13 @@ public class Shift extends Activity {
     label(box,"Pair only with your own SFL laptop. While enabled, this app checks for a working shift. It sends precise location to SFL during paired work, including while your phone is locked. Location pauses on breaks and after logout.",16,Color.DKGRAY);
     label(box,"Your manager sees the distance status and time away after five minutes beyond 15 m. Keep notifications on. You can pause or forget the pairing at any time.",15,Color.DKGRAY);
     info=label(box,"",17,BLUE);
-    code=new EditText(this); code.setHint("12-character laptop code"); code.setSingleLine(true);
-    code.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+    account=new EditText(this); account.setHint("Portal email or username"); account.setSingleLine(true);
+    account.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+    box.addView(account);
+    code=new EditText(this); code.setHint("Same setup code as on laptop"); code.setSingleLine(true);
+    code.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+    code.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+    code.setSaveEnabled(false);
     box.addView(code);
     action=new Button(this); action.setBackgroundColor(BLUE); action.setTextColor(Color.WHITE);
     action.setOnClickListener(v->toggle()); box.addView(action);
@@ -59,11 +64,12 @@ public class Shift extends Activity {
   }
   void refresh(){
     boolean paired=prefs.contains(TOKEN);
+    account.setVisibility(paired?View.GONE:View.VISIBLE);
     code.setVisibility(paired?View.GONE:View.VISIBLE);
     forget.setVisibility(paired?View.VISIBLE:View.GONE);
     action.setEnabled(!pending);
     action.setText(running?"Pause automatic checks":paired?"Resume automatic checks":"Pair and enable automatic checks");
-    info.setText(status.isEmpty()?(paired?"Paused":"Enter the code from your laptop"):status);
+    info.setText(status.isEmpty()?(paired?"Paused":"First choose Pair devices in your laptop account menu. Enter the same setup code here within 10 minutes."):status);
   }
   final Runnable repaint=new Runnable(){ public void run(){refresh();ui.postDelayed(this,1500);} };
   public void onResume(){super.onResume();repaint.run();}
@@ -83,21 +89,23 @@ public class Shift extends Activity {
   }
   void toggle(){
     if(running){stopService(new Intent(this,Monitor.class));return;}
-    String value=code.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
-    if(!prefs.contains(TOKEN)&&!value.matches("[0-9a-f]{12}")){code.setError("Enter the 12-character code");return;}
+    String id=account.getText().toString().trim();
+    String value=code.getText().toString();
+    if(!prefs.contains(TOKEN) && id.isEmpty()){account.setError("Enter the portal username shown on the laptop");return;}
+    if(!prefs.contains(TOKEN) && (value.length()<8 || value.length()>128)){code.setError("Enter the same setup code used on your laptop");return;}
     if(!allowed()){
       String[] permissions=Build.VERSION.SDK_INT>=33 ? new String[]{Manifest.permission.ACCESS_COARSE_LOCATION,Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.POST_NOTIFICATIONS} :
         new String[]{Manifest.permission.ACCESS_COARSE_LOCATION,Manifest.permission.ACCESS_FINE_LOCATION};
       requestPermissions(permissions,1);return;
     }
     if(prefs.contains(TOKEN)){start();return;}
-    pending=true;status="Pairing…";refresh();
+    pending=true;status="Pairing…";code.setText("");refresh();
     io.execute(()->{
       try{
-        JSONObject result=post(new JSONObject().put("action","pair").put("code",value).put("automatic",true));
+        JSONObject result=post(new JSONObject().put("action","pair").put("id",id).put("pin",value).put("automatic",true));
         prefs.edit().putString(TOKEN,result.getString("secret")).commit();
         ui.post(()->{pending=false;code.setText("");status="Paired";if(hasWindowFocus()) start();else refresh();});
-      }catch(Exception ex){ui.post(()->{pending=false;status="Pairing failed. Check the connection and request a fresh code.";refresh();});}
+      }catch(Exception ex){ui.post(()->{pending=false;status="Pairing failed. Check the username, setup code and connection. Start again on the laptop if the request expired.";refresh();});}
     });
   }
   static JSONObject post(JSONObject body)throws Exception{

@@ -2,7 +2,7 @@ name: Build SFL Android pilot
 on:
   push:
     branches: [pilot/phone-distance]
-    paths: ['companion/**', '.github/workflows/phone-pilot.yml']
+    paths: ['companion/*', '.github/workflows/phone-pilot.yml']
   workflow_dispatch:
 permissions:
   contents: read
