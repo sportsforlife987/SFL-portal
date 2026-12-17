@@ -445,7 +445,7 @@ function agentDashboard(data) {
       ${data.shiftDistanceEnabled && current.status === 'Working' ? `<section class="panel"><h2>Phone distance check</h2>
         ${data.devices?.here ? `<p>Automatic checks pause during breaks and after logout. Keep this tab visible and SFL Shift enabled on your phone.</p>
         <button type="button" class="secondary" id="distance-toggle">${distanceRun ? 'Stop sharing' : 'Resume sharing'}</button>` :
-        '<p>To enable automatic checks, open the account menu and choose Register devices.</p>'}
+        '<p>To enable automatic checks, open the account menu and choose Pair devices.</p>'}
         <p role="status" id="distance-state">${esc(distanceRun?.text || '')}</p></section>` : ''}
       <div id="pattern-reviews" aria-live="polite">${agentReviews(current)}</div>
     </section>
@@ -779,10 +779,11 @@ function deviceSetup(data) {
     <p>${devices.here ? 'This browser is registered.' : devices.registered ? 'A different browser is registered.' : 'Set up SFL Shift on your Android phone.'}
       ${devices.registered ? 'Completing a new pairing disconnects the previous pair.' : ''}</p>
     <input type="hidden" name="action" value="register">
-    <label>Registration code<input name="pin" type="password" autocomplete="off" maxlength="128" required></label>
+    <label>Setup code<input name="pin" type="password" autocomplete="off" minlength="8" maxlength="128" required></label>
+    <small>Enter the same code on this laptop first, then in SFL Shift on your phone.</small>
     <label class="check"><input type="checkbox" name="consent" value="yes" required>
       I agree to automatic phone and laptop location checks during working shifts, including when my phone is locked. My manager sees distance status and time away. I can stop sharing.</label>
-    <button>Get one-time pairing code</button>
+    <button>Start pairing</button>
   </form>`;
 }
 
@@ -798,7 +799,7 @@ function accountSettings(user) {
         <label>Current code<input type="password" name="pin" autocomplete="off" maxlength="128" required></label>
         <label>New code<input type="password" name="next" autocomplete="new-password" minlength="8" maxlength="128" required></label>
         <label>Confirm new code<input type="password" name="confirm" autocomplete="new-password" minlength="8" maxlength="128" required></label>
-        <small>Existing devices stay connected. Unused pairing codes expire immediately.</small>
+        <small>Existing devices stay connected. Pending pairing requests expire immediately.</small>
         <button>Change registration code</button>
       </form></details>` : ''}</div>`;
 }
@@ -856,7 +857,7 @@ async function load() {
       app.innerHTML = `<section class="panel sign-in stack">
         <h1>Phone distance test</h1>
         <p>Test for up to 30 minutes without changing attendance. This replaces an active distance check.</p>
-        <p>Use Register devices in the account menu first. Keep this tab visible, enable SFL Shift, then lock your phone.</p>
+        <p>Use Pair devices in the account menu first. Keep this tab visible, enable SFL Shift, then lock your phone.</p>
         <button type="button" id="distance-toggle">Start test</button>
         <p role="status" id="distance-state">Ready to test</p>
         <small>Readings must show more than 15 metres of separation for 300 seconds after allowing for location accuracy.</small>
@@ -1065,15 +1066,34 @@ document.addEventListener('submit', async event => {
       const result = await request(form.dataset.api, data);
       if (form.dataset.api === 'register-device') {
         if (!form.isConnected || !panel.open) return;
-        if (result.code) {
-          content.innerHTML = `<p>Enter this one-time code in SFL Shift within 10 minutes.</p>
-            <h2>${esc(result.code)}</h2><p>Keep the registration code private. Only the one-time code goes on the phone.</p>
-            <button type="button" id="device-ready">I’ve paired my phone</button>`;
-          document.querySelector('#device-ready').onclick = async () => {
-            panel.close();
-            await load();
-            message(view?.devices?.here ? 'This browser is registered.' : 'Pairing not confirmed yet.');
+        if (result.requestId) {
+          content.innerHTML = `<p>On your Android phone, open SFL Shift and enter this portal username.</p>
+            <h2>${esc(result.id)}</h2><p>Enter the same setup code within 10 minutes, then tap <strong>Pair and enable automatic checks</strong>.</p>
+            <p role="status" id="pair-status">Waiting for your phone…</p>`;
+          const status = content.querySelector('#pair-status');
+          const checkPair = async () => {
+            if (!panel.open || !status.isConnected) return;
+            try {
+              const state = await request('pair-status?request=' + encodeURIComponent(result.requestId));
+              if (!panel.open || !status.isConnected) return;
+              if (state.paired) {
+                panel.close();
+                await load();
+                message('Phone paired. Distance checks start automatically during working shifts.');
+                return;
+              }
+              if (!state.waiting) {
+                status.textContent = 'Pairing expired or cancelled. Reopen Pair devices to try again.';
+                return;
+              }
+              status.textContent = 'Waiting for your phone…';
+            } catch (error) {
+              if (error.status === 401) return signIn();
+              status.textContent = 'Connection interrupted. Checking again…';
+            }
+            setTimeout(checkPair, 4000);
           };
+          setTimeout(checkPair, 3000);
           return;
         }
         message('Registration code changed. Existing devices remain paired.');

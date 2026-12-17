@@ -55,10 +55,12 @@ test('portal workflow from registration through shift, tracking, approval, corre
   const initial = now;
   store.update(data => { data.registrationVerifier = credentials('fixture-setup'); });
   const register = { action: 'register', consent: 'yes', pin: 'fixture-setup' };
-  const pair = code => ({ action: 'pair', automatic: true, code });
+  const pair = (id, pin = register.pin) => ({ action: 'pair', automatic: true, id, pin });
   const managerPair = await call('register-device', register, manager);
   const laptop = action => call('device-distance', { ...pilot, action, at: now }, manager + '; ' + managerPair.cookie);
-  const paired = await call('phone-distance', pair(managerPair.data.code));
+  await call('phone-distance', pair(agent), undefined, 401);
+  await call('phone-distance', pair(managerEmail, 'wrong-code'), undefined, 401);
+  const paired = await call('phone-distance', pair(managerEmail));
   await laptop('start');
   for (let seconds = 0; seconds <= 300; seconds += 20) {
     now = initial + seconds * 1000;
@@ -83,8 +85,14 @@ test('portal workflow from registration through shift, tracking, approval, corre
   await call('device-distance', startPair, cookie, 403);
   await call('register-device', { ...register, pin: 'invalid' }, cookie, 403);
   const binding = await call('register-device', register, cookie);
-  const { data: { secret } } = await call('phone-distance', pair(binding.data.code));
-  await call('phone-distance', pair(binding.data.code), undefined, 401);
+  const browserSession = cookie + '; ' + binding.cookie;
+  const checkPair = 'pair-status?request=' + binding.data.requestId;
+  assert.equal((await call(checkPair, undefined, browserSession)).data.waiting, true);
+  await call('phone-distance', pair(agent, 'Fixture-setup'), undefined, 401);
+  const { data: { secret } } = await call('phone-distance', pair(agent.toUpperCase()));
+  assert.equal((await call(checkPair, undefined, browserSession)).data.paired, true);
+  assert.equal((await call(checkPair, undefined, cookie)).data.paired, false);
+  await call('phone-distance', pair(agent), undefined, 401);
   await call('device-distance', startPair, cookie, 403);
   cookie += '; ' + binding.cookie;
   await call('device-distance', startPair, cookie);
@@ -92,7 +100,7 @@ test('portal workflow from registration through shift, tracking, approval, corre
   const unused = await call('register-device', register, management);
   await call('register-device', rotation, cookie, 403);
   await call('register-device', rotation, manager);
-  await call('phone-distance', pair(unused.data.code), undefined, 401);
+  await call('phone-distance', pair(unused.data.id, rotation.next), undefined, 401);
   for (let attempt = 0; attempt < 5; attempt++) {
     await call('register-device', { ...register, pin: 'invalid' }, management, 403);
   }
@@ -105,7 +113,8 @@ test('portal workflow from registration through shift, tracking, approval, corre
   await call('device-distance', { action: 'stop' }, cookie);
   assert.equal((await call('phone-distance', reading)).data.active, false);
   const replacementDevice = await call('register-device', { ...register, pin: rotation.next }, cookie);
-  const newPhone = await call('phone-distance', pair(replacementDevice.data.code));
+  await call('phone-distance', pair(agent), undefined, 401);
+  const newPhone = await call('phone-distance', pair(replacementDevice.data.id, rotation.next));
   const phoneStatus = async () => (await call('phone-distance', { action: 'status', secret: newPhone.data.secret })).data.active;
   await call('phone-distance', reading, undefined, 401);
   const live = (await call('dashboard?from=2026-11-01&to=2026-11-30', undefined, manager)).data;

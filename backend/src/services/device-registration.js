@@ -48,19 +48,25 @@ export function setupDevice(data, id, key, res, secure, now, input) {
   }
   check(!data.users.some(u => u.id !== id && !u.removedAt && u.devices?.browser === key),
     'This browser is linked to another account.');
-  const code = randomBytes(6).toString('hex');
-  user.pendingDevices = { browser: key, code, until: now + 600000 };
-  return { code };
+  const requestId = randomBytes(16).toString('hex');
+  user.pendingDevices = { browser: key, requestId, attempts: 0, until: now + 600000 };
+  return { requestId, id: user.id };
 }
 
-export function claimPhone(data, code, now) {
-  const user = data.users.find(u => !u.removedAt && u.pendingDevices?.code === code && u.pendingDevices.until > now);
-  check(user, 'Invalid or expired registration code.', 401);
-  const browser = user.pendingDevices.browser;
+export function claimPhone(data, id, pin, now) {
+  const user = data.users.find(u => !u.removedAt && u.id === id);
+  const pending = user?.pendingDevices;
+  const failure = { error: 'Check the account, setup code and pending laptop request.' };
+  check(pending?.requestId && pending.until > now, failure.error, 401);
+  if (!matches(pin, data.registrationVerifier ?? initialVerifier)) {
+    if (++pending.attempts >= 5) delete user.pendingDevices;
+    return failure;
+  }
+  const { browser, requestId } = pending;
   check(!data.users.some(u => u.id !== user.id && !u.removedAt && u.devices?.browser === browser),
     'This browser is already linked to another account.');
   const value = randomBytes(32).toString('hex');
-  user.devices = { browser, phone: digest(value), approvedAt: now };
+  user.devices = { browser, requestId, phone: digest(value), approvedAt: now };
   delete user.pendingDevices;
   for (const s of Object.values(data.sessions)) if (s.id === user.id) delete s.distance;
   return { secret: value };

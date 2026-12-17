@@ -175,19 +175,29 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
   }
   if (post && route === '/api/phone-distance') {
     const input = await body(req);
-    const pairing = input.action === 'pair';
-    const secret = pairing ? input.code : input.secret;
-    requireInput(typeof secret === 'string' && (pairing ? /^[a-f0-9]{12}$/ : /^[a-f0-9]{64}$/).test(secret), 'Invalid pairing.', 401);
-    if (pairing) {
-      requireInput(input.automatic === true, 'Install SFL Shift to register this phone.', 409);
-      return json(res, await store.update(data => claimPhone(data, secret, now)));
+    if (input.action === 'pair') {
+      const login = normalizeUsername(input.id);
+      const id = managerLogin && login === managerLogin ? 'manager' : login;
+      requireInput(input.automatic === true && id && typeof input.pin === 'string' &&
+        input.pin.length >= 8 && input.pin.length <= 128, 'Use the updated SFL Shift app and enter your setup code.', 401);
+      const result = await store.update(data => claimPhone(data, id, input.pin, now));
+      return json(res, result, result.error ? 401 : 200);
     }
+    requireInput(typeof input.secret === 'string' && /^[a-f0-9]{64}$/.test(input.secret), 'Invalid pairing.', 401);
     const update = data => phoneUpdate(data, input, today, now, shiftLocation, shiftDistanceEnabled);
     if (input.action === 'status') return json(res, update(state));
     return json(res, await store.update(update));
   }
   const browser = browserKey(req);
   requireInput(user, 'Sign in to continue.', 401);
+  if (req.method === 'GET' && route === '/api/pair-status') {
+    const requestId = url.searchParams.get('request');
+    requireInput(/^[a-f0-9]{32}$/.test(requestId ?? ''), 'Invalid request.');
+    const paired = isRegistered(user, browser) && user.devices.requestId === requestId;
+    const pending = user.pendingDevices;
+    return json(res, { paired, waiting: pending?.requestId === requestId &&
+      pending.browser === browser && pending.until > now });
+  }
   if (post && user.role === 'agent') {
     // A removal can revoke the session while this request waits for the database lock.
     const source = store;
