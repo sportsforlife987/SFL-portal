@@ -28,6 +28,11 @@ if (!store.read().users.length) {
 }
 
 const assets = {
+  '/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json'],
+  '/src/install.js': ['src/install.js', 'text/javascript'],
+  '/icon-180.png': ['icon-180.png', 'image/png'],
+  '/icon-192.png': ['icon-192.png', 'image/png'],
+  '/icon-512.png': ['icon-512.png', 'image/png'],
   '/': ['index.html', 'text/html'],
   '/src/app.js': ['src/app.js', 'text/javascript'],
   '/src/shift-progress.js': ['src/shift-progress.js', 'text/javascript'],
@@ -46,7 +51,7 @@ const server = createServer(async (req, res) => {
     if (!asset) return res.writeHead(404).end();
     const bytes = await readFile(new URL('../../frontend/' + asset[0], import.meta.url));
     res.setHeader('X-System-1', 'ready');
-    res.writeHead(200, { 'Content-Type': asset[1] + '; charset=utf-8' }).end(bytes);
+    res.writeHead(200, { 'Content-Type': asset[1] === 'image/png' ? asset[1] : asset[1] + '; charset=utf-8' }).end(bytes);
   } catch (error) {
     if (!error.status) console.error(error);
     res.writeHead(error.status ?? 500, { 'Content-Type': 'application/json' })

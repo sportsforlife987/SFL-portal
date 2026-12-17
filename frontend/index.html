@@ -4,12 +4,24 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SFL-portal · Pre-Sales Attendance</title>
+<link rel='icon' href='/icon-192.png'>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<meta name="apple-mobile-web-app-title" content="SFL Portal">
+<meta name="theme-color" content="#0057d9">
+<script type="module" src="/src/install.js"></script>
 <link rel="stylesheet" href="/src/styles.css">
 <script type="module" src="/src/app.js"></script>
 </head>
 <body>
-<header><div class="shell mast"><a href="/" class="brand"><span class="mark" aria-hidden="true">1</span><span>SFL-portal<small>Sports For Life · Pre-Sales</small></span></a><div class="mast-tools"><button type="button" class="secondary" id="theme-toggle" aria-label="Dark mode" aria-pressed="false" hidden>Dark mode</button><div id="account"></div></div></div></header>
+<header><div class="shell mast"><a href="/" class="brand"><img class="mark" src="/icon-192.png" alt=""><span>SFL-portal<small>Sports For Life · Pre-Sales</small></span></a><div class="mast-tools"><button type="button" class="secondary" id="theme-toggle" aria-label="Dark mode" aria-pressed="false" hidden>Dark mode</button><div id="account"></div></div></div></header>
 <main class="shell" id="app" aria-busy="true"><p>Loading attendance portal…</p></main>
+<dialog id="install-help" aria-labelledby="install-title">
+  <h2 id="install-title">Add SFL Portal to your home screen</h2>
+  <p><strong>iPhone or iPad</strong> — Open this page in Safari, tap Share, then Add to Home Screen. Keep Open as Web App on if shown and tap Add.</p>
+  <p><strong>Android</strong> — Open this page in Chrome, tap ⋮, then Add to Home screen and Install.</p>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
 <div id="notice" class="notice" role="status" aria-live="polite"></div>
 </body>
 </html>
