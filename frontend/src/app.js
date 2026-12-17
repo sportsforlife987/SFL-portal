@@ -62,7 +62,7 @@ function captureLocation() {
     throw new Error('Open SFL-portal on localhost or HTTPS in a browser that supports location.');
   }
   return new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(
-    ({ coords }) => resolve({ latitude: coords.latitude, longitude: coords.longitude, accuracy: coords.accuracy }),
+    ({ coords, timestamp }) => resolve({ latitude: coords.latitude, longitude: coords.longitude, accuracy: coords.accuracy, timestamp }),
     error => reject(new Error(error.code === 1
       ? 'Location access is blocked. Allow it in your browser and try again.'
       : 'Your location could not be found. Check your device location settings and try again.')),
@@ -74,6 +74,47 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, char =>
 const option = (value, label = value) => '<option value="' + esc(value) + '">' + esc(label) + '</option>';
 let range = {};
 let view;
+let distanceRun;
+const distanceTest = new URLSearchParams(location.search).has('distance-test');
+function stopDistance() {
+  if (!distanceRun) return;
+  clearInterval(distanceRun.timer);
+  distanceRun = undefined;
+  void request('device-distance', { action: 'stop' }).catch(() => {});
+}
+window.addEventListener('pagehide', () => {
+  if (!distanceRun) return;
+  clearInterval(distanceRun.timer);
+  distanceRun = undefined;
+  navigator.sendBeacon('/api/device-distance', JSON.stringify({ action: 'stop' }));
+});
+async function laptopCheck(run) {
+  if (run.busy || document.hidden || run !== distanceRun) return;
+  run.busy = true;
+  try {
+    const location = await captureLocation();
+    if (run !== distanceRun) return;
+    const result = await request('device-distance', { action: run.started ? 'update' : 'start',
+      day: run.day, location, at: location.timestamp, test: distanceTest });
+    run.started = true;
+    run.text = result.code ? 'Enter ' + result.code + ' on your phone within 2 minutes.' : result.status;
+    if (distanceTest && result.lastReading) {
+      run.text += ' · Last phone reading ' + new Date(result.lastReading).toLocaleTimeString() +
+        ' · Accuracy: phone ±' + result.phoneAccuracy + ' m, laptop ±' + Math.ceil(location.accuracy) +
+        ' m · Confirmed separation: ' + result.seconds + ' s';
+    }
+  } catch (error) {
+    run.text = error.message;
+    if (run === distanceRun && (!run.started || error.status === 409 || error.status === 401)) stopDistance();
+  } finally {
+    run.busy = false;
+    const output = document.querySelector('#distance-state');
+    if (output && (!distanceRun || run === distanceRun)) {
+      output.textContent = run.text;
+      document.querySelector('#distance-toggle').textContent = distanceRun ? 'Stop sharing' : 'Pair phone';
+    }
+  }
+}
 let noticeTimer;
 let managerTab = 'overview';
 let idleDetector;
@@ -153,6 +194,7 @@ function message(text) {
   noticeTimer = setTimeout(() => { notice.textContent = ''; }, 7000);
 }
 function signIn(username = '', instruction = 'Use your individual attendance account.') {
+  stopDistance();
   resetPatterns();
   idleController?.abort();
   idleController = idleDetector = undefined;
@@ -258,7 +300,11 @@ function shiftActivity(current) {
 
 function reviewDetails(row, employee = false) {
   const labels = { held: 'Held key', click: 'Repeated clicks', motion: 'Repeated pointer movements' };
-  return (row.activityReviews ?? []).map(item => `<div class="pattern-review">
+  const away = (row.distanceReviews ?? []).map(item => `<div class="pattern-review">
+    <strong class="attendance-alert">Time away · Needs review</strong>
+    <p>${time(item.start)}–${time(item.end)} IST · The estimated distance between the phone and laptop exceeded 15 m for at least 5 minutes.</p>
+  </div>`).join('');
+  return away + (row.activityReviews ?? []).map(item => `<div class="pattern-review">
     <span class="attendance-alert">Needs review</span>
     <p>${esc(labels[item.kind])} · ${time(item.start)}–${time(item.flaggedAt)} IST</p>
     ${item.explanation ? '<p><strong>Employee explanation</strong><br>' + esc(item.explanation) + '</p>' :
@@ -274,6 +320,7 @@ let lastProgressUpdate = 0;
 function agentDashboard(data) {
   lastProgressUpdate = performance.now();
   const { current, user, today, officeSite } = data;
+  if (current.status !== 'Working' || distanceRun?.day !== today) stopDistance();
   const heading = landingHeading(user, current.status, Date.now());
   const needsWorkMode = !current.workMode && current.disposition !== 'leave';
   let shiftAction = '';
@@ -373,6 +420,10 @@ function agentDashboard(data) {
     </section>` : ''}
     <section class="panel"><h2>Activity review</h2>
       <p class="subtle">While you work in this tab, 15 minutes of held keys or repetitive pointer activity can alert the admins. This does not reduce your hours. The detector ignores text fields and never records keys, typed content or screenshots.</p>
+      ${data.shiftDistanceEnabled && current.status === 'Working' ? `<section class="panel"><h2>Phone distance check</h2>
+        <p>On your laptop, pair the SFL companion app to share location during work. Keep this tab visible. Breaks and logout end pairing. Your manager sees review times when the devices stay over 15 m apart for 5 minutes.</p>
+        <button type="button" class="secondary" id="distance-toggle">${distanceRun ? 'Stop sharing' : 'Pair phone'}</button>
+        <p role="status" id="distance-state">${esc(distanceRun?.text || '')}</p></section>` : ''}
       <div id="pattern-reviews" aria-live="polite">${reviewDetails(current, true)}</div>
     </section>
     <details class="panel" id="agent-corrections"><summary>Attendance correction</summary>
@@ -650,6 +701,17 @@ async function load() {
   try {
     view = await request('dashboard?' + new URLSearchParams(range));
     account.innerHTML = '<form data-api="sign-out"><button class="secondary">Sign out of portal</button></form>';
+    if (distanceTest) {
+      app.innerHTML = `<section class="panel sign-in stack">
+        <h1>Phone distance test</h1>
+        <p>Test for up to 30 minutes without changing attendance. Pairing replaces any current distance check.</p>
+        <p>Allow location on this laptop and keep this tab visible. Enter the code in SFL Companion, allow background location, then lock your phone.</p>
+        <button type="button" id="distance-toggle">Pair phone</button>
+        <p role="status" id="distance-state">Ready to pair</p>
+        <small>Readings must show more than 15 metres of separation for 300 seconds after allowing for location accuracy.</small>
+        <a href="/">Return to attendance</a></section>`;
+      return;
+    }
     const heading = view.user.role === 'manager' ? managerDashboard(view) :
       view.user.role === 'agent' ? agentDashboard(view) : '<h1>Team attendance</h1>';
     const logoutOptionsOpen = app.querySelector('.logout-options')?.open;
@@ -768,6 +830,20 @@ document.addEventListener('click', async event => {
     selectManagerTab(tab);
     return;
   }
+  if (event.target.id === 'distance-toggle') {
+    if (distanceRun) {
+      stopDistance();
+      event.target.textContent = 'Pair phone';
+      document.querySelector('#distance-state').textContent = 'Stopped';
+    } else {
+      event.target.textContent = 'Stop sharing';
+      document.querySelector('#distance-state').textContent = 'Getting laptop location…';
+      distanceRun = { day: view.today };
+      distanceRun.timer = setInterval(laptopCheck, 20000, distanceRun);
+      void laptopCheck(distanceRun);
+    }
+    return;
+  }
   if (event.target.id === 'enable-screen-inactivity') {
     await startScreenInactivity(true);
     return;
@@ -854,6 +930,7 @@ document.addEventListener('submit', async event => {
 });
 let polling = false;
 async function refreshDashboard() {
+  if (distanceTest) return;
   const approvals = document.querySelector('#pending-registrations');
   if (view?.user.role === 'manager' && approvals) {
     try {
@@ -905,7 +982,8 @@ async function refreshDashboard() {
       data.current.correctionRequest?.status !== view.current.correctionRequest?.status ||
       data.current.workMode !== view.current.workMode) return await load();
     const reviews = document.querySelector('#pattern-reviews');
-    if (reviews && JSON.stringify(data.current.activityReviews) !== JSON.stringify(view.current.activityReviews)) {
+    if (reviews && (JSON.stringify(data.current.activityReviews) !== JSON.stringify(view.current.activityReviews) ||
+      JSON.stringify(data.current.distanceReviews) !== JSON.stringify(view.current.distanceReviews))) {
       const drafts = new Map([...reviews.querySelectorAll('form')].map(form =>
         [form.elements.flaggedAt.value, form.elements.reason.value]));
       reviews.innerHTML = reviewDetails(data.current, true);

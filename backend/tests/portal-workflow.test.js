@@ -21,7 +21,7 @@ test('portal workflow from registration through shift, tracking, approval, corre
   const server = createServer(async (req, res) => {
     try {
       await api(req, res, new URL(req.url, 'http://localhost'), store,
-        { provider: 'gmail', to: 'admin@example.com', from: 'portal@example.com' }, undefined, { managerEmail });
+        { provider: 'gmail', to: 'admin@example.com', from: 'portal@example.com' }, undefined, { managerEmail, shiftDistanceEnabled: true });
     } catch (error) {
       res.writeHead(error.status ?? 500).end(error.message);
     }
@@ -50,10 +50,40 @@ test('portal workflow from registration through shift, tracking, approval, corre
   await call('approve-agent', { id: agent }, manager);
   const { cookie } = await signIn(agent);
   const { cookie: management } = await signIn('management');
+  const beforeTest = store.read().records;
+  const pilot = { day, test: true, location: { ...agentLocation, accuracy: 3 } };
+  const initial = now;
+  const laptop = action => call('device-distance', { ...pilot, action, at: now }, manager);
+  const first = await laptop('start');
+  const paired = await call('phone-distance', { action: 'pair', code: first.data.code });
+  for (let seconds = 0; seconds <= 300; seconds += 20) {
+    now = initial + seconds * 1000;
+    if (seconds) await laptop('update');
+    await call('phone-distance', { secret: paired.data.secret, at: now,
+      location: { ...pilot.location, latitude: 19.001 } });
+  }
+  now += 1000;
+  const readingTest = await laptop('update');
+  assert.equal(readingTest.data.seconds, 300);
+  assert.match(readingTest.data.status, /Time away/);
+  assert.deepEqual(store.read().records, beforeTest);
+  now = initial + 1800000;
+  assert.equal((await call('phone-distance', { secret: paired.data.secret })).data.stopped, true);
+  now = initial;
   await call('approve-agent', { id: agent }, management, 403);
   await call('acknowledge', {}, cookie);
   await call('work-mode', { day, mode: 'home' }, cookie);
   await call('attendance', { action: 'login', location: agentLocation }, cookie);
+  const startPair = { action: 'start', day, location: agentLocation, at: now };
+  await call('device-distance', startPair, manager, 404);
+  const { data: { code } } = await call('device-distance', startPair, cookie);
+  const { data: { secret } } = await call('phone-distance', { action: 'pair', code });
+  await call('phone-distance', { action: 'pair', code }, undefined, 401);
+  const reading = { secret, at: now, location: agentLocation };
+  await call('phone-distance', reading);
+  await call('phone-distance', reading, undefined, 400);
+  await call('device-distance', { action: 'stop' }, cookie);
+  await call('phone-distance', reading, undefined, 401);
   const live = (await call('dashboard?from=2026-11-01&to=2026-11-30', undefined, manager)).data;
   assert.deepEqual(live.liveAgents, [
     { id: agent, name: 'Fixture agent', city: 'Mumbai', status: 'Working', workMode: 'home', start: now, timing: [], productiveMinutes: 0 }

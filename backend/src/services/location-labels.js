@@ -4,7 +4,7 @@ const sites = JSON.parse(readFileSync(new URL('../config/attendance-sites.json',
 export const officeSite = sites.find(site => site.defaultOffice);
 const radians = degrees => degrees * Math.PI / 180;
 
-function distanceMetres(point, site) {
+export function distanceMetres(point, site) {
   const latitudeDelta = radians(site.latitude - point.latitude);
   const longitudeDelta = radians(site.longitude - point.longitude);
   const haversine = Math.sin(latitudeDelta / 2) ** 2 +

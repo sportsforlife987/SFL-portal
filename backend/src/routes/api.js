@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { compareDevices } from '../services/device-distance.js';
 import { credentials, matches } from '../models/store.js';
 import { at, dayOf, validDay } from '../utils/time.js';
 import { breakTypes, changeStatus, recordScreenTracking, summarize } from '../services/attendance.js';
@@ -126,7 +127,8 @@ function correct(record, input, now) {
 }
 
 export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
-  { secureCookies = process.env.SECURE_COOKIES === '1', managerEmail = process.env.MANAGER_EMAIL } = {}) {
+  { secureCookies = process.env.SECURE_COOKIES === '1', managerEmail = process.env.MANAGER_EMAIL,
+    shiftDistanceEnabled = process.env.SHIFT_DISTANCE_ENABLED === '1' } = {}) {
   const now = Date.now();
   const today = dayOf(now);
   const route = url.pathname;
@@ -169,6 +171,48 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     res.setHeader('Set-Cookie', 'system1=' + next + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400' +
       (secureCookies ? '; Secure' : ''));
     return json(res, safeUser(account));
+  }
+  if (post && route === '/api/phone-distance') {
+    const input = await body(req);
+    const pairing = input.action === 'pair';
+    const secret = pairing ? input.code : input.secret;
+    requireInput(typeof secret === 'string' && (pairing ? /^[a-f0-9]{12}$/ : /^[a-f0-9]{64}$/).test(secret), 'Invalid pairing.', 401);
+    const lookup = data => Object.values(data.sessions).find(s => s.expires > now &&
+      s.distance?.day === today && (pairing ? s.distance.code === secret && s.distance.until > now :
+        s.distance.secret === secret));
+    requireInput(lookup(state), 'Pair again from your laptop.', 401);
+    return json(res, await store.update(data => {
+      const laptop = lookup(data);
+      const pair = laptop?.distance;
+      const record = pair?.test ?? (laptop && data.records[key(laptop.id, today)]);
+      if (pair?.test && now >= pair.test.start + 30 * 60000) {
+        delete laptop.distance;
+        return { stopped: true };
+      }
+      requireInput(pair && record?.start != null && record.end == null &&
+        !record.breaks.some(b => b.end == null), 'Distance check ended.', 409);
+      if (pairing) {
+        delete pair.code;
+        pair.secret = randomBytes(32).toString('hex');
+        return { secret: pair.secret };
+      }
+      if (input.action === 'stop') {
+        delete laptop.distance;
+        return {};
+      }
+      if (now - pair.fix.at > 120000) {
+        delete laptop.distance;
+        return { stopped: true };
+      }
+      const point = shiftLocation(input.location);
+      requireInput(Number.isFinite(input.at) && input.at > (pair.phoneAt ?? 0) &&
+        Math.abs(now - input.at) <= 30000, 'Fresh reading required.');
+      if (input.at - pair.phoneAt > 45000) delete pair.separation;
+      pair.phoneAt = input.at;
+      pair.status = compareDevices(pair, point, now, record);
+      if (pair.test) pair.phoneAccuracy = Math.ceil(point.accuracy);
+      return { status: pair.status };
+    }));
   }
   requireInput(user, 'Sign in to continue.', 401);
   if (post && user.role === 'agent') {
@@ -215,7 +259,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       summarize(current, now, { includeProgress: true });
     const agents = teamAccess ? state.users.filter(item => item.role === 'agent' && !pendingApproval(item)) : [];
     return json(res, {
-      user: safeUser(user), today, trial: state.trial, current: currentSummary, rows, officeSite,
+      user: safeUser(user), today, trial: state.trial, current: currentSummary, rows, officeSite, shiftDistanceEnabled,
       agents: agents.map(safeUser),
       formerAgents: teamAccess ? state.users.filter(item => item.removedAt && rows.some(row => row.id === item.id)).map(safeUser) : [],
       liveAgents: user.role === 'manager' ? agents.map(({ id, name, city }) => {
@@ -224,6 +268,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
         return { id, name, city, productiveMinutes, status: inactivityActive ? 'Screen inactivity' : status, workMode,
           timing: flags.filter(flag => ['Late login', 'Early logout'].includes(flag)),
           activityReviews: record.activityReviews,
+          distanceReviews: record.distanceReviews,
           lateReason: record.lateReason, end: record.end, logoutLocation: workMode === 'office' ? logoutLocation : undefined,
           start: record.start, loginLocation: workMode === 'office' ? loginLocation : undefined,
           officeNetwork: record.officeNetwork };
@@ -242,6 +287,39 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
   }
   requireInput(post, 'Endpoint unavailable.', 404);
   const input = await body(req);
+  if (route === '/api/device-distance' && (user.role === 'agent' || input.test === true || input.action === 'stop')) {
+    return json(res, await store.update(data => {
+      const self = data.sessions[token];
+      requireInput(self?.id === user.id, 'Sign in again.', 401);
+      if (input.action === 'stop') {
+        delete self.distance;
+        return {};
+      }
+      const shift = data.records[key(user.id, today)];
+      const testing = input.test === true;
+      requireInput(testing || shiftDistanceEnabled, 'Shift distance checks are disabled.', 403);
+      requireInput(input.day === today && (testing || (shift?.start != null && shift.end == null &&
+        !shift.breaks.some(b => b.end == null))), 'Start a working shift first.', 409);
+      const point = shiftLocation(input.location);
+      requireInput(Number.isFinite(input.at) && Math.abs(now - input.at) <= 30000, 'Fresh reading required.');
+      if (input.action === 'start') {
+        for (const s of Object.values(data.sessions)) if (s.id === user.id) delete s.distance;
+        self.distance = { day: today, code: randomBytes(6).toString('hex'), until: now + 120000 };
+        if (testing) self.distance.test = { start: now, breaks: [] };
+      }
+      const pair = self.distance;
+      requireInput(pair?.day === today && (pair.secret || pair.until > now), 'Start pairing again.', 409);
+      requireInput(Boolean(pair.test) === testing && (!testing || now < pair.test.start + 30 * 60000),
+        'Test ended. Pair again to start another test.', 409);
+      requireInput(!pair.fix || input.at > pair.fix.at, 'Fresh reading required.');
+      if (pair.fix && input.at - pair.fix.at > 45000) delete pair.separation;
+      pair.fix = { ...point, at: input.at };
+      const fresh = pair.phoneAt >= now - 45000;
+      return { code: pair.code, status: fresh ? pair.status : 'Waiting for phone location',
+        ...(testing && fresh ? { phoneAccuracy: pair.phoneAccuracy, lastReading: pair.phoneAt,
+          seconds: pair.separation ? Math.floor((pair.separation.last - pair.separation.start) / 1000) : 0 } : {}) };
+    }));
+  }
   if (route === '/api/acknowledge' && user.role === 'agent') {
     await store.update(data => {
       const account = data.users.find(item => item.id === user.id);
@@ -345,6 +423,9 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       }
       try { changeStatus(record, input.action, input.type, now); }
       catch (error) { requireInput(false, error.message, 409); }
+      for (const s of Object.values(data.sessions)) if (s.id === user.id) {
+        delete s.distance;
+      }
       delete record.patternSession;
       if (locationField) record[locationField] = location;
       if (input.action === 'login' && record.workMode === 'office' && checkOfficeNetwork) {

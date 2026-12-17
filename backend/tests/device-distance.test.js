@@ -1,0 +1,34 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { compareDevices } from '../src/services/device-distance.js';
+
+function setup() {
+  const shift = { start: 0, breaks: [] };
+  const laptop = {};
+  function sample(t, metres = 30, accuracy = 2, age = 0) {
+    laptop.fix = { latitude: 0, longitude: 0, accuracy, at: t - age };
+    return compareDevices(laptop, { latitude: metres / 111195, longitude: 0, accuracy }, t, shift);
+  }
+  return { sample, shift };
+}
+test('five continuous minutes produce one review, with no positions recorded', () => {
+  const { shift, sample } = setup();
+  for (let t = 0; t < 300000; t += 20000) sample(t);
+  assert.equal(shift.distanceReviews, undefined);
+  sample(300000);
+  sample(320000);
+  assert.deepEqual(shift.distanceReviews, [{ start: 0, end: 320000 }]);
+});
+test('uncertainty, return, stale laptop, reporting gap and break interrupt the timer', () => {
+  for (const kind of ['accuracy','near','stale','gap','break']) {
+    const { shift, sample } = setup();
+    for (let t = 0; t <= 200000; t += 20000) sample(t);
+    if (kind === 'accuracy') sample(220000, 30, 12);
+    if (kind === 'near') sample(220000, 10);
+    if (kind === 'stale') sample(220000, 30, 2, 46000);
+    if (kind === 'break') shift.breaks.push({start: 210000, end: 230000});
+    if (kind !== 'gap') sample(240000);
+    for (let t = 260000; t <= 340000; t += 20000) sample(t);
+    assert.equal(shift.distanceReviews, undefined, kind);
+  }
+});
