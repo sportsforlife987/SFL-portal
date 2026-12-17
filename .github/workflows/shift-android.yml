@@ -21,7 +21,7 @@ jobs:
           api="$ANDROID_HOME/platforms/android-35/android.jar"
           mkdir -p classes dex
           aapt2 compile --dir res -o res.zip
-          aapt2 link -I "$api" --manifest AndroidManifest.xml --version-code 2 --version-name 1.1 -o raw.apk res.zip
+          aapt2 link -I "$api" --manifest AndroidManifest.xml --version-code 3 --version-name 1.2 -o raw.apk res.zip
           javac --release 11 -cp "$api" -d classes Shift.java
           jar cf app.jar -C classes .
           d8 --lib "$api" --min-api 29 --output dex app.jar

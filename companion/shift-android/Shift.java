@@ -2,6 +2,9 @@ package in.sportsforlife.attendance.shift;
 
 import android.Manifest;
 import android.app.*;
+import android.bluetooth.*;
+import android.bluetooth.le.*;
+import java.util.UUID;
 import android.content.*;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -24,7 +27,8 @@ public class Shift extends Activity {
   final Handler ui=new Handler(Looper.getMainLooper());
   EditText account, code;
   TextView info;
-  Button action, forget;
+  Button action, forget, bluetooth;
+  static volatile String radioState="Waiting for a shift";
   boolean pending;
   SharedPreferences prefs;
   int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
@@ -43,6 +47,13 @@ public class Shift extends Activity {
     label(box,"Shift distance",30,Color.BLACK);
     label(box,"Pair only with your own SFL laptop. While enabled, this app checks for a working shift. It sends precise location to SFL during paired work, including while your phone is locked. Location pauses on breaks and after logout.",16,Color.DKGRAY);
     label(box,"Your manager sees the distance status and time away after five minutes beyond 15 m. Keep notifications on. You can pause or forget the pairing at any time.",15,Color.DKGRAY);
+    label(box,"Optional Bluetooth helps your laptop check GPS errors. During checks, nearby devices can see a temporary SFL signal. Your name and pairing code are never broadcast.",15,Color.DKGRAY);
+    bluetooth=new Button(this);box.addView(bluetooth);
+    bluetooth.setOnClickListener(v->{
+      if(prefs.getBoolean("ble",false))setBluetooth(false);
+      else if(Build.VERSION.SDK_INT>=31)requestPermissions(new String[]{Manifest.permission.BLUETOOTH_ADVERTISE,Manifest.permission.BLUETOOTH_CONNECT},2);
+      else setBluetooth(true);
+    });
     info=label(box,"",17,BLUE);
     account=new EditText(this); account.setHint("Portal email or username"); account.setSingleLine(true);
     account.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
@@ -62,7 +73,14 @@ public class Shift extends Activity {
       refresh();
     });
   }
+  void setBluetooth(boolean on){
+    prefs.edit().putBoolean("ble",on).apply();
+    radioState="Waiting for a shift";
+    if(running)startService(new Intent(this,Monitor.class).setAction("radio"));
+    refresh();
+  }
   void refresh(){
+    bluetooth.setText(prefs.getBoolean("ble",false)?"Bluetooth: "+radioState+" · Turn off":"Enable Bluetooth checks");
     boolean paired=prefs.contains(TOKEN);
     account.setVisibility(paired?View.GONE:View.VISIBLE);
     code.setVisibility(paired?View.GONE:View.VISIBLE);
@@ -80,6 +98,10 @@ public class Shift extends Activity {
   }
   public void onRequestPermissionsResult(int request,String[] names,int[] grants){
     super.onRequestPermissionsResult(request,names,grants);
+    if(request==2){
+      boolean ok=grants.length==2 && grants[0]==0 && grants[1]==0;
+      setBluetooth(ok);if(!ok)status="Bluetooth unavailable. Location alone is still available.";return;
+    }
     if(allowed()) toggle(); else {status="Enable precise location and notifications in app settings to continue.";refresh();}
   }
   void start(){
@@ -123,6 +145,70 @@ public class Shift extends Activity {
     }finally{c.disconnect();}
   }
   public static class Monitor extends Service implements LocationListener {
+    static final UUID SERVICE=UUID.fromString("72364338-951e-4c97-80bd-a4b086dc93a8");
+    static final UUID PROOF=UUID.fromString("af778119-e748-4445-b6a4-734e2731e299");
+    volatile BluetoothGattServer server;
+    BluetoothLeAdvertiser advertiser;
+    AdvertiseCallback callback;
+    volatile byte[] proof;
+    volatile boolean broadcasting;
+    final Runnable expire=()->radioOff("Waiting for a fresh check");
+    void radioOff(String reason){
+      h.removeCallbacks(expire);
+      proof=null;broadcasting=false;radioState=reason;
+      try{if(advertiser!=null && callback!=null)advertiser.stopAdvertising(callback);}catch(Exception ignored){}
+      try{if(server!=null)server.close();}catch(Exception ignored){}
+      server=null;advertiser=null;callback=null;
+    }
+    void radio(String value){
+      if(!getSharedPreferences(PREF,0).getBoolean("ble",false)||value.length()!=32){
+        radioOff("Waiting for a shift");return;
+      }
+      try{
+        BluetoothManager manager=getSystemService(BluetoothManager.class);
+        BluetoothAdapter adapter=manager.getAdapter();
+        if(adapter==null||!adapter.isEnabled()){radioOff("Turn on Bluetooth");return;}
+        byte[] next=new byte[16];
+        for(int k=0;k<16;k++)next[k]=(byte)Integer.parseInt(value.substring(k*2,k*2+2),16);
+        proof=next;
+        h.removeCallbacks(expire);h.postDelayed(expire,45000);
+        if(server!=null)return;
+        advertiser=adapter.getBluetoothLeAdvertiser();
+        if(advertiser==null){radioOff("Broadcast unsupported");return;}
+        final BluetoothGattServerCallback handler=new BluetoothGattServerCallback(){
+          public void onServiceAdded(int result,BluetoothGattService service){
+            h.post(()->{
+              if(handlerRef!=this || server==null)return;
+              if(result!=BluetoothGatt.GATT_SUCCESS){radioOff("Service unavailable");return;}
+              callback=new AdvertiseCallback(){
+                public void onStartSuccess(AdvertiseSettings settings){
+                  if(callback==this){broadcasting=true;radioState="Ready";}
+                }
+                public void onStartFailure(int err){if(callback==this)radioOff("Broadcast failed");}
+              };
+              try{
+                advertiser.startAdvertising(new AdvertiseSettings.Builder().setConnectable(true)
+                  .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED).build(),
+                  new AdvertiseData.Builder().addServiceUuid(new ParcelUuid(SERVICE)).build(),callback);
+              }catch(Exception e){radioOff("Permission unavailable");}
+            });
+          }
+          public void onCharacteristicReadRequest(BluetoothDevice device,int request,int offset,BluetoothGattCharacteristic item){
+            BluetoothGattServer s=server;byte[] bytes=proof;
+            if(s==null||handlerRef!=this)return;
+            boolean valid=offset==0 && PROOF.equals(item.getUuid()) && bytes!=null;
+            try{s.sendResponse(device,request,valid?BluetoothGatt.GATT_SUCCESS:BluetoothGatt.GATT_FAILURE,0,valid?bytes:null);}
+            catch(Exception ignored){}
+          }
+        };
+        handlerRef=handler;
+        server=manager.openGattServer(this,handler);
+        BluetoothGattService service=new BluetoothGattService(SERVICE,BluetoothGattService.SERVICE_TYPE_PRIMARY);
+        service.addCharacteristic(new BluetoothGattCharacteristic(PROOF,BluetoothGattCharacteristic.PROPERTY_READ,BluetoothGattCharacteristic.PERMISSION_READ));
+        if(server==null||!server.addService(service))radioOff("Service unavailable");
+      }catch(Exception e){radioOff("Check Bluetooth permissions");}
+    }
+    volatile BluetoothGattServerCallback handlerRef;
     final Handler h=new Handler(Looper.getMainLooper());
     LocationManager locations;
     NotificationManager notifications;
@@ -138,6 +224,7 @@ public class Shift extends Activity {
     }
     public int onStartCommand(Intent i,int flags,int id){
       if(i==null||"pause".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}
+      if("radio".equals(i.getAction())){radioOff("Waiting for next check");if(!live)stopSelf();return START_NOT_STICKY;}
       if(live)return START_NOT_STICKY;
       notifications=getSystemService(NotificationManager.class);
       notifications.createNotificationChannel(new NotificationChannel(CHANNEL,"Shift checks",NotificationManager.IMPORTANCE_LOW));
@@ -161,7 +248,7 @@ public class Shift extends Activity {
         try{
           JSONObject b=new JSONObject().put("secret",secret);
           if(fix==null)b.put("action","status");
-          else b.put("at",fix.getTime()).put("location",new JSONObject().put("latitude",fix.getLatitude())
+          else b.put("bluetoothReady",broadcasting).put("at",fix.getTime()).put("location",new JSONObject().put("latitude",fix.getLatitude())
             .put("longitude",fix.getLongitude()).put("accuracy",fix.getAccuracy()));
           if(!live)return;
           JSONObject result=post(b);
@@ -171,17 +258,23 @@ public class Shift extends Activity {
               getSharedPreferences(PREF,0).edit().clear().apply();stopSelf();return;
             }
             if(fix!=null){later(result.optString("status","Waiting for laptop"),15000);return;}
-            if(!result.optBoolean("active")){later("Waiting for working shift · location off",30000);return;}
+            if(!result.optBoolean("active")){radioOff("Waiting for a shift");later("Waiting for working shift · location off",30000);return;}
+            radio(result.optString("bluetoothProof",""));
             locate();
           });
-        }catch(Exception e){h.post(()->{if(live)later("Connection interrupted · location off",20000);});}
+        }catch(Exception e){h.post(()->{if(live){radioOff("Offline");later("Connection interrupted · location off",20000);}});}
       });
     }
+    Location best;
+    final Runnable finishFix=()->{
+      if(!live||!waiting||best==null)return;
+      waiting=false;locations.removeUpdates(this);h.removeCallbacks(this.timeout);send(best);
+    };
     final Runnable timeout=()->{
-      waiting=false;locations.removeUpdates(this);later("No fresh location · check GPS",5000);
+      waiting=false;h.removeCallbacks(finishFix);locations.removeUpdates(this);later("No fresh location · check GPS",5000);
     };
     void locate(){
-      waiting=true;show("Sharing shift location");
+      waiting=true;best=null;show(broadcasting?"Sharing location · Bluetooth on":"Sharing shift location");
       h.postDelayed(timeout,16000);
       for(String provider:new String[]{"fused","gps","network"}){
         try{if(locations.isProviderEnabled(provider))locations.requestLocationUpdates(provider,1000L,0f,this,Looper.getMainLooper());}
@@ -190,13 +283,15 @@ public class Shift extends Activity {
     }
     public void onLocationChanged(Location fix){
       if(!live||!waiting||!fix.hasAccuracy()||Math.abs(System.currentTimeMillis()-fix.getTime())>10000)return;
-      waiting=false;locations.removeUpdates(this);h.removeCallbacks(timeout);send(fix);
+      if(best==null)h.postDelayed(finishFix,3500);
+      if(best==null||fix.getAccuracy()<best.getAccuracy())best=fix;
+      if(best.getAccuracy()<=4)finishFix.run();
     }
     public void onStatusChanged(String p,int s,Bundle b){}
     public void onProviderEnabled(String p){}
     public void onProviderDisabled(String p){}
     public void onDestroy(){
-      live=running=false;h.removeCallbacksAndMessages(null);
+      live=running=false;radioOff("Paused");h.removeCallbacksAndMessages(null);
       if(locations!=null)locations.removeUpdates(this);
       status="Automatic checks paused";stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();
     }
