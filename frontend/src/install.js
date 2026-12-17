@@ -1,15 +1,11 @@
 const standalone = matchMedia('(display-mode: standalone)');
-const button = document.createElement('button');
-button.type = 'button';
-button.className = 'secondary';
-button.textContent = 'Install app';
-document.querySelector('.mast-tools').prepend(button);
+const button = document.querySelector('#install-app');
 
 let pending;
 let installed = false;
 function updateButton() {
-  button.hidden = !window.isSecureContext || installed || standalone.matches ||
-    navigator.standalone || (!pending && !navigator.maxTouchPoints);
+  const installedHere = installed || standalone.matches || navigator.standalone;
+  button.hidden = !window.isSecureContext || installedHere;
 }
 
 window.addEventListener('beforeinstallprompt', event => {

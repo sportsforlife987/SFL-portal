@@ -14,12 +14,36 @@
 <script type="module" src="/src/app.js"></script>
 </head>
 <body>
-<header><div class="shell mast"><a href="/" class="brand"><img class="mark" src="/icon-192.png" alt=""><span>SFL-portal<small>Sports For Life · Pre-Sales</small></span></a><div class="mast-tools"><button type="button" class="secondary" id="theme-toggle" aria-label="Dark mode" aria-pressed="false" hidden>Dark mode</button><div id="account"></div></div></div></header>
+<header><div class="shell mast">
+  <a href="/" class="brand"><img class="mark" src="/icon-192.png" alt=""><span>SFL-portal<small>Sports For Life · Pre-Sales</small></span></a>
+  <div class="mast-tools">
+    <div id="preferences">
+      <button type="button" class="secondary" id="install-app" hidden>Install app</button>
+      <button type="button" class="secondary" id="theme-toggle" aria-pressed="false" hidden>Dark mode</button>
+    </div>
+    <details id="account" hidden>
+      <summary aria-label="Account menu"><span id="avatar"></span><span id="account-name"></span></summary>
+      <nav aria-label="Account and attendance">
+        <button data-panel="location">Change work location</button>
+        <button data-panel="correction">Attendance correction</button>
+        <button data-panel="history">Attendance history</button>
+        <button data-panel="settings">Account settings</button>
+        <form data-api="sign-out"><button>Sign out</button></form>
+      </nav>
+    </details>
+  </div>
+</div></header>
+<dialog id="account-panel" aria-labelledby="panel-title">
+  <div class="panel-heading"><h2 id="panel-title"></h2><form method="dialog"><button class="secondary" aria-label="Close">×</button></form></div>
+  <div id="panel-content"></div>
+  <p id="panel-error" role="alert"></p>
+</dialog>
 <main class="shell" id="app" aria-busy="true"><p>Loading attendance portal…</p></main>
 <dialog id="install-help" aria-labelledby="install-title">
   <h2 id="install-title">Add SFL Portal to your home screen</h2>
   <p><strong>iPhone or iPad</strong> — Open this page in Safari, tap Share, then Add to Home Screen. Keep Open as Web App on if shown and tap Add.</p>
   <p><strong>Android</strong> — Open this page in Chrome, tap ⋮, then Add to Home screen and Install.</p>
+  <p><strong>Desktop</strong> — In Chrome or Edge, use the install icon in the address bar if available.</p>
   <form method="dialog"><button>Close</button></form>
 </dialog>
 <div id="notice" class="notice" role="status" aria-live="polite"></div>

@@ -4,6 +4,10 @@ import { shiftProgress, workCountdown } from './shift-progress.js';
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
 const account = document.querySelector('#account');
+const panel = document.querySelector('#account-panel');
+const content = document.querySelector('#panel-content');
+const panelError = document.querySelector('#panel-error');
+const preferences = document.querySelector('#preferences');
 const themeToggle = document.querySelector('#theme-toggle');
 const systemTheme = matchMedia('(prefers-color-scheme: dark)');
 let themePreference;
@@ -13,6 +17,7 @@ function applyTheme() {
   const dark = themePreference === 'dark' || (themePreference !== 'light' && systemTheme.matches);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   themeToggle.setAttribute('aria-pressed', String(dark));
+  themeToggle.textContent = account.hidden ? 'Dark mode' : 'Theme · ' + (dark ? 'Dark' : 'Light');
   themeToggle.hidden = false;
 }
 
@@ -199,7 +204,12 @@ function signIn(username = '', instruction = 'Use your individual attendance acc
   idleController?.abort();
   idleController = idleDetector = undefined;
   view = undefined;
-  account.innerHTML = '';
+  if (panel.open) panel.close();
+  content.replaceChildren();
+  account.open = false;
+  account.hidden = true;
+  document.querySelector('.mast-tools').prepend(preferences);
+  applyTheme();
   app.innerHTML = `<div class="login-layout"><section class="panel sign-in">
     <h1>Sign in</h1><p class="subtle">${esc(instruction)}</p>
     <form class="stack" data-api="sign-in">
@@ -374,20 +384,7 @@ function agentDashboard(data) {
         <button name="mode" value="office">Office</button>
         <button class="secondary" name="mode" value="home">Work from home</button>
       </form>
-    </section>` : current.workMode && current.start == null && current.end == null && current.disposition !== 'leave' ?
-      `<section class="panel work-choice">
-        <p>Today’s work location · <strong>${workModeLabel(current.workMode)}</strong></p>
-        <details>
-          <summary>Change work location</summary>
-          <form class="row" data-api="work-mode">
-            <input type="hidden" name="day" value="${esc(today)}">
-            <input type="hidden" name="previousMode" value="${esc(current.workMode)}">
-            ${current.workMode === 'office'
-              ? '<button name="mode" value="home">Switch to Work from home</button>'
-              : '<button name="mode" value="office">Switch to Office</button>'}
-          </form>
-        </details>
-      </section>` : ''}
+    </section>` : ''}
     <section class="panel hero"><div class="shift-brief"><h2>Today’s shift</h2>
       <span class="shift-hours">10:00 AM–7:00 PM</span>
       ${current.lunchSlot ? '<p class="subtle lunch-slot">Lunch slot · ' + esc(current.lunchSlot) + '</p>' : ''}</div>
@@ -439,17 +436,6 @@ function agentDashboard(data) {
         <p role="status" id="distance-state">${esc(distanceRun?.text || '')}</p></section>` : ''}
       <div id="pattern-reviews" aria-live="polite">${reviewDetails(current, true)}</div>
     </section>
-    <details class="panel" id="agent-corrections"><summary>Attendance correction</summary>
-      <div id="correction-status">${correctionStatus(data.correctionRequests)}</div>
-      ${!current.correctedAt && current.disposition !== 'leave' && current.correctionRequest?.status !== 'pending' ? `
-        <form class="stack" data-api="request-correction">
-          <input type="hidden" name="day" value="${esc(today)}">
-          <p>Enter today’s actual shift and break times in IST. Include every break you took.</p>
-          ${correctionTimes(current)}
-          <label>Reason<textarea name="reason" maxlength="300" required></textarea></label>
-          <div><button class="secondary">Request correction</button></div>
-        </form>` : ''}
-    </details>
     ${user.acknowledgedAt ? '' : `<section class="panel"><h2>Policy acknowledgement</h2>
     <form class="stack" data-api="acknowledge"><label class="check"><input type="checkbox" required>
     I have read and understood the Pre-Sales Attendance and Productivity Tracking Policy. I agree to follow it and understand that violations may lead to disciplinary action as per company policy.</label>
@@ -676,12 +662,12 @@ function managerCorrections(data) {
     ${rows ? `<ul class="approval-list">${rows}</ul>` : '<p class="subtle">No pending requests.</p>'}`;
 }
 
-function report(data) {
+function report(data, inDialog = false) {
   const manager = data.user.role !== 'agent';
   const ids = new Map([...data.agents, ...(data.formerAgents ?? [])].map(user =>
     [user.id, user.role === 'former-agent' ? user.name + ' (former account)' : user.name]));
   const rows = data.rows;
-  return `<section class="panel"><h2>${manager ? 'Attendance report' : 'Attendance history'}</h2>
+  return `<section class="panel">${inDialog ? '' : '<h2>' + (manager ? 'Attendance report' : 'Attendance history') + '</h2>'}
     ${manager ? `<div class="row actions"><button class="secondary" data-period="day">Today</button>
       <button class="secondary" data-period="week">Previous week</button><button class="secondary" data-period="month">Previous month</button>
       <button class="secondary" data-export="week">Export previous week CSV</button>
@@ -723,11 +709,103 @@ function report(data) {
   </section>`;
 }
 
+function renderAccount(user) {
+  account.hidden = false;
+  const name = user.name.trim() || user.id;
+  document.querySelector('#account-name').textContent = name.split(/\s+/)[0];
+  document.querySelector('#avatar').textContent = name.slice(0, 1).toUpperCase();
+  const agent = user.role === 'agent' && !distanceTest;
+  account.querySelector('[data-panel="location"]').hidden = !agent;
+  account.querySelector('[data-panel="correction"]').hidden = !agent && (user.role !== 'manager' || distanceTest);
+  account.querySelector('[data-panel="history"]').hidden = distanceTest;
+  account.querySelector('form').before(preferences);
+  applyTheme();
+}
+
+function locationOptions({ current, today }) {
+  const label = '<p>Today’s location · <strong>' + workModeLabel(current.workMode) + '</strong></p>';
+  if (current.disposition === 'leave') return '<p>You’re on approved leave today.</p>';
+  if (current.start != null || current.end != null) return label +
+    '<p>You can change work location before shift login. Contact your manager to correct a recorded shift.</p>';
+  return label + `<form class="stack" data-api="work-mode">
+    <input type="hidden" name="day" value="${esc(today)}">
+    ${current.workMode ? '<input type="hidden" name="previousMode" value="' + esc(current.workMode) + '">' : ''}
+    ${current.workMode !== 'office' ? '<button name="mode" value="office">Switch to Office</button>' : ''}
+    ${current.workMode !== 'home' ? '<button name="mode" value="home">Switch to Work from home</button>' : ''}
+    <small>You can change this until you log in for your shift.</small>
+  </form>`;
+}
+
+function correctionPanel({ current, today, correctionRequests }) {
+  const status = correctionStatus(correctionRequests);
+  if (current.correctedAt) return status + '<p>Today’s attendance has already been corrected.</p>';
+  if (current.disposition === 'leave') return status + '<p>You’re on approved leave today.</p>';
+  if (current.correctionRequest?.status === 'pending') return status + '<p>Your request is awaiting review.</p>';
+  return status + `<form class="stack" data-api="request-correction">
+    <input type="hidden" name="day" value="${esc(today)}">
+    <p>Enter today’s actual shift and break times in IST. Include every break you took.</p>
+    ${correctionTimes(current)}
+    <label>Reason<textarea name="reason" maxlength="300" required></textarea></label>
+    <div><button>Request correction</button></div>
+  </form>`;
+}
+
+function accountSettings(user) {
+  return `<div class="stack"><div><strong>${esc(user.name)}</strong><br>${esc(user.id)}
+    <br><small>${esc([user.city, user.role].filter(Boolean).join(' · '))}</small></div>
+    <label>Theme on this device<select id="theme-choice">
+      <option value="system">Use device setting</option><option value="light">Light</option><option value="dark">Dark</option>
+    </select></label></div>`;
+}
+
+function closeAccount() {
+  account.open = false;
+  account.querySelector('summary').focus();
+}
+account.addEventListener('click', event => {
+  const button = event.target.closest('button');
+  if (!button || button === themeToggle || button.form) return;
+  const page = button.dataset.panel;
+  closeAccount();
+  if (!page) return;
+  if (view.user.role === 'manager' && page !== 'settings') {
+    selectManagerTab(document.querySelector('#manager-tab-' + (page === 'history' ? 'reports' : 'corrections')));
+    return;
+  }
+  if (view.user.role === 'management' && page === 'history') {
+    document.querySelector('#date-range').scrollIntoView();
+    return;
+  }
+  panel.dataset.page = page;
+  panelError.textContent = '';
+  document.querySelector('#panel-title').textContent = button.textContent;
+  if (page === 'settings') {
+    content.innerHTML = accountSettings(view.user);
+    content.querySelector('select').value = themePreference || 'system';
+  } else if (page === 'location') content.innerHTML = locationOptions(view);
+  else if (page === 'correction') content.innerHTML = correctionPanel(view);
+  else content.innerHTML = report(view, true);
+  panel.showModal();
+  panel.scrollTop = 0;
+});
+panel.addEventListener('close', () => {
+  if (!panel.open) content.replaceChildren();
+});
+document.addEventListener('click', event => {
+  if (!account.contains(event.target)) account.open = false;
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && account.open) closeAccount();
+});
+account.addEventListener('focusout', event => {
+  if (event.relatedTarget && !account.contains(event.relatedTarget)) account.open = false;
+});
+
 async function load() {
   resetPatterns();
   try {
     view = await request('dashboard?' + new URLSearchParams(range));
-    account.innerHTML = '<form data-api="sign-out"><button class="secondary">Sign out of portal</button></form>';
+    renderAccount(view.user);
     if (distanceTest) {
       app.innerHTML = `<section class="panel sign-in stack">
         <h1>Phone distance test</h1>
@@ -743,13 +821,12 @@ async function load() {
       view.user.role === 'agent' ? agentDashboard(view) : '<h1>Team attendance</h1>';
     const logoutOptionsOpen = app.querySelector('.logout-options')?.open;
     const emergencyOpen = app.querySelector('#emergency-logout')?.open;
-    const correctionsOpen = app.querySelector('#agent-corrections')?.open;
     const gapsOpen = app.querySelector('#tracking-gaps')?.open;
-    app.innerHTML = view.user.role === 'manager' ? heading : heading + report(view);
+    app.innerHTML = view.user.role === 'management' ? heading + report(view) : heading;
+    if (panel.open && panel.dataset.page === 'history') content.innerHTML = report(view, true);
     if (view.user.role === 'manager') refreshManagerNotifications();
     if (logoutOptionsOpen) app.querySelector('.logout-options')?.setAttribute('open', '');
     if (emergencyOpen) app.querySelector('#emergency-logout')?.setAttribute('open', '');
-    if (correctionsOpen) app.querySelector('#agent-corrections')?.setAttribute('open', '');
     if (gapsOpen) app.querySelector('#tracking-gaps')?.setAttribute('open', '');
     if (view.user.role === 'agent') {
       void startScreenInactivity();
@@ -763,6 +840,15 @@ async function load() {
 }
 
 document.addEventListener('change', event => {
+  if (event.target.id === 'theme-choice') {
+    themePreference = event.target.value === 'system' ? undefined : event.target.value;
+    try {
+      if (themePreference) localStorage.setItem('system1-theme', themePreference);
+      else localStorage.removeItem('system1-theme');
+    } catch {}
+    applyTheme();
+    return;
+  }
   if (event.target.id !== 'review-action') return;
   const action = event.target.value;
   const target = document.querySelector('#review-fields');
@@ -896,6 +982,7 @@ document.addEventListener('submit', async event => {
   const form = event.target;
   if (!form.dataset.api && form.id !== 'date-range') return;
   event.preventDefault();
+  panelError.textContent = '';
   const data = Object.fromEntries(new FormData(form, event.submitter ?? undefined));
   if (form.dataset.api === 'explain-activity') data.flaggedAt = Number(data.flaggedAt);
   if (form.dataset.api === 'remove-agent' && !confirm('Remove ' + data.id +
@@ -929,6 +1016,7 @@ document.addEventListener('submit', async event => {
         })).filter(item => item.start || item.end).sort((a, b) => a.start.localeCompare(b.start));
       }
       const result = await request(form.dataset.api, data);
+      if (panel.contains(form)) panel.close();
       if (form.dataset.api === 'register') {
         signIn(result.id, 'Registration submitted. You can sign in once an admin approves your account.');
         app.querySelector('[name="password"]').focus();
@@ -952,7 +1040,10 @@ document.addEventListener('submit', async event => {
       if (['review', 'agents', 'trial', 'acknowledge'].includes(form.dataset.api)) message('Saved.');
     }
     await load();
-  } catch (error) { message(error.message); }
+  } catch (error) {
+    if (panel.open && panel.contains(form)) panelError.textContent = error.message;
+    else message(error.message);
+  }
   finally { buttons.forEach(button => { button.disabled = false; }); }
 });
 let polling = false;
