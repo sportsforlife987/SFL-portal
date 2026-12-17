@@ -197,6 +197,12 @@ test('shift actions respect work mode and only successful logins and logouts que
     assert.equal(blocked.status, 403);
     assert.match(await blocked.text(), /outside the 100 m radius of Rustomjee Central Park/);
     assert.equal(store.read().records['office-agent/' + today].start, undefined);
+    const switchHome = { day: today, previousMode: 'office', mode: 'home' };
+    const switchOffice = { day: today, previousMode: 'home', mode: 'office' };
+    assert.ok((await post('work-mode', switchHome, officeCookie)).ok);
+    assert.equal(store.read().records['office-agent/' + today].workMode, 'home');
+    assert.ok((await post('work-mode', switchOffice, officeCookie)).ok);
+    assert.equal(store.read().records['office-agent/' + today].workMode, 'office');
     assert.equal(store.read().adminMail, undefined);
     assert.ok((await post('work-mode', { mode: 'home', day: today }, cookie)).ok);
     assert.ok((await post('work-mode', { mode: 'home', day: today }, cookie)).ok);
@@ -204,8 +210,10 @@ test('shift actions respect work mode and only successful logins and logouts que
     assert.equal((await dashboard()).current.workMode, 'home');
     assert.equal(store.read().adminMail, undefined);
     assert.ok((await post('attendance', { action: 'login', location }, cookie)).ok);
+    assert.equal((await post('work-mode', switchOffice, cookie)).status, 409);
     assert.equal((await post('attendance', { action: 'login', location }, cookie)).status, 409);
     assert.ok((await post('attendance', { action: 'logout', location }, cookie)).ok);
+    assert.equal((await post('work-mode', switchOffice, cookie)).status, 409);
     assert.equal((await post('attendance', { action: 'logout', location }, cookie)).status, 409);
     const messages = Object.values(store.read().adminMail);
     assert.equal(messages.length, 2);

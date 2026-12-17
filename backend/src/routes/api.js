@@ -337,8 +337,10 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       const id = key(user.id, today);
       const record = data.records[id] ??= newRecord(user.id, today);
       requireInput(record.disposition !== 'leave', 'Your attendance is marked as approved leave today.', 409);
-      requireInput(!record.workMode || record.workMode === input.mode,
-        'Your work location has already been selected for today.', 409);
+      requireInput(record.start == null && record.end == null,
+        'Your shift has already started. Work location is locked for today.', 409);
+      requireInput(record.workMode === input.mode || record.workMode === input.previousMode,
+        'Your work location changed in another tab. Refresh to see the latest choice.', 409);
       record.workMode = input.mode;
     });
     return json(res, {});

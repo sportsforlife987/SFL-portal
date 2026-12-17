@@ -374,7 +374,20 @@ function agentDashboard(data) {
         <button name="mode" value="office">Office</button>
         <button class="secondary" name="mode" value="home">Work from home</button>
       </form>
-    </section>` : ''}
+    </section>` : current.workMode && current.start == null && current.end == null && current.disposition !== 'leave' ?
+      `<section class="panel work-choice">
+        <p>Today’s work location · <strong>${workModeLabel(current.workMode)}</strong></p>
+        <details>
+          <summary>Change work location</summary>
+          <form class="row" data-api="work-mode">
+            <input type="hidden" name="day" value="${esc(today)}">
+            <input type="hidden" name="previousMode" value="${esc(current.workMode)}">
+            ${current.workMode === 'office'
+              ? '<button name="mode" value="home">Switch to Work from home</button>'
+              : '<button name="mode" value="office">Switch to Office</button>'}
+          </form>
+        </details>
+      </section>` : ''}
     <section class="panel hero"><div class="shift-brief"><h2>Today’s shift</h2>
       <span class="shift-hours">10:00 AM–7:00 PM</span>
       ${current.lunchSlot ? '<p class="subtle lunch-slot">Lunch slot · ' + esc(current.lunchSlot) + '</p>' : ''}</div>
@@ -929,7 +942,7 @@ document.addEventListener('submit', async event => {
       if (form.dataset.api === 'attendance') message(result.warning || 'Attendance updated.');
       if (form.dataset.api === 'late-reason') message('Your late login reason was saved.');
       if (form.dataset.api === 'explain-activity') message('Explanation saved for your manager.');
-      if (form.dataset.api === 'work-mode') message('Work location saved for today.');
+      if (form.dataset.api === 'work-mode') message('Today’s work location: ' + workModeLabel(data.mode));
       if (form.dataset.api === 'approve-agent') message('Account approved. The agent can now sign in.');
       if (form.dataset.api === 'remove-agent') message('Account removed. The email can be reused. Past attendance remains in Reports.');
       if (form.dataset.api === 'emergency-logout') message('Emergency logout request sent to Roopesh.');
