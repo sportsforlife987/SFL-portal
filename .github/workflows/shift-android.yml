@@ -1,0 +1,38 @@
+name: SFL Shift Android
+on:
+  push:
+    branches: [pilot/phone-distance]
+    paths: ['companion/shift-android/**', '.github/workflows/shift-android.yml']
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and verify signed Android test package
+        working-directory: companion/shift-android
+        run: |
+          set -eu
+          export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          api="$ANDROID_HOME/platforms/android-35/android.jar"
+          mkdir -p classes dex
+          aapt2 compile --dir res -o res.zip
+          aapt2 link -I "$api" --manifest AndroidManifest.xml --version-code 1 --version-name 1.0 -o raw.apk res.zip
+          javac --release 11 -cp "$api" -d classes Shift.java
+          jar cf app.jar -C classes .
+          d8 --lib "$api" --min-api 29 --output dex app.jar
+          zip -j raw.apk dex/classes.dex
+          zipalign -f 4 raw.apk aligned.apk
+          keytool -genkeypair -keystore pilot.jks -storepass android -keypass android -alias pilot -keyalg RSA -keysize 2048 -validity 365 -dname "CN=SFL Shift Pilot"
+          apksigner sign --ks pilot.jks --ks-pass pass:android --out SFL-Shift.apk aligned.apk
+          apksigner verify --print-certs SFL-Shift.apk
+          sha256sum SFL-Shift.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SFL-Shift
+          path: companion/shift-android/SFL-Shift.apk
+          retention-days: 14
