@@ -1,0 +1,17 @@
+{
+  "expo": {
+    "name": "SFL Companion",
+    "slug": "sfl-companion",
+    "version": "1.0.0",
+    "icon": "./icon.png",
+    "ios": { "bundleIdentifier": "in.sportsforlife.attendance.companion" },
+    "android": { "package": "in.sportsforlife.attendance.companion" },
+    "plugins": ["expo-secure-store", ["expo-location", {
+      "isIosBackgroundLocationEnabled": true,
+      "isAndroidBackgroundLocationEnabled": true,
+      "isAndroidForegroundServiceEnabled": true,
+      "locationWhenInUsePermission": "Compare your phone with your paired work laptop during a shift.",
+      "locationAlwaysAndWhenInUsePermission": "Continue shift distance checks while locked. You can stop sharing at any time."
+    }]]
+  }
+}

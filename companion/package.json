@@ -1,0 +1,13 @@
+{
+  "dependencies": {
+    "expo": "^55.0.32",
+    "expo-location": "55.1.15",
+    "expo-secure-store": "55.0.18",
+    "expo-task-manager": "55.0.20",
+    "react": "19.2.0",
+    "react-native": "0.83.10"
+  },
+  "name": "sfl-companion",
+  "version": "1.0.0",
+  "main": "index.js"
+}
