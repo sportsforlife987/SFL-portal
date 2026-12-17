@@ -28,6 +28,7 @@ if (!store.read().users.length) {
 }
 
 const assets = {
+  '/SFL-Portal-QR.png': ['SFL-Portal-QR.png', 'image/png'],
   '/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json'],
   '/src/install.js': ['src/install.js', 'text/javascript'],
   '/icon-180.png': ['icon-180.png', 'image/png'],

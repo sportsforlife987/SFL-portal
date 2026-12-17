@@ -158,14 +158,21 @@ function signIn(username = '', instruction = 'Use your individual attendance acc
   idleController = idleDetector = undefined;
   view = undefined;
   account.innerHTML = '';
-  app.innerHTML = `<section class="panel sign-in">
+  app.innerHTML = `<div class="login-layout"><section class="panel sign-in">
     <h1>Sign in</h1><p class="subtle">${esc(instruction)}</p>
     <form class="stack" data-api="sign-in">
       <label>Work email or existing username<input name="id" value="${esc(username)}" autocomplete="username"
         autocapitalize="none" spellcheck="false" required></label>
       <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
       <div class="row"><button>Sign in</button><button type="button" class="secondary" data-auth-view="register">Register as an agent</button></div>
-    </form></section>`;
+    </form></section>
+    <aside class="panel phone-install" aria-labelledby="phone-title">
+      <h2 id="phone-title">Get SFL Portal on your phone</h2>
+      <img src="/SFL-Portal-QR.png" width="205" height="205" alt="QR code for https://sfl-portal.vercel.app/">
+      <p class="subtle">Scan with your phone’s camera and open the link.</p>
+      <p><strong>Android</strong> · Tap Install app in Chrome.<br>
+      <strong>iPhone</strong> · In Safari, tap Share → Add to Home Screen.</p>
+    </aside></div>`;
 }
 function register() {
   app.innerHTML = `<section class="panel sign-in">

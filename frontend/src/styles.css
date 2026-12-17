@@ -42,6 +42,17 @@ h2 { font-size: 1.2rem; }
 .subtle, small { color: var(--muted); }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: clamp(16px, 3vw, 30px); margin-block: 18px; }
 .sign-in { max-width: 430px; margin-inline: auto; }
+.login-layout { display: grid; grid-template-columns: minmax(0, 430px) minmax(0, 350px); justify-content: center; gap: 20px; margin-block: 18px; }
+.login-layout > .panel { width: 100%; margin: 0; display: flex; flex-direction: column; justify-content: center; }
+.phone-install { text-align: center; font-size: .9rem; }
+.phone-install img { max-width: 100%; height: auto; margin: 4px auto 14px; border-radius: 12px; }
+.phone-install p:last-child { margin-bottom: 0; }
+@media (max-width: 800px), (display-mode: standalone) {
+  .login-layout { grid-template-columns: minmax(0, 430px); }
+}
+@media (display-mode: standalone) {
+  .login-layout > .phone-install { display: none; }
+}
 .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 18px; align-items: start; background: transparent; }
 .shift-brief { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 12px; }
 .shift-brief h2, .shift-brief p { margin: 0; }
