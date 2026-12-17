@@ -421,7 +421,7 @@ function agentDashboard(data) {
     <section class="panel"><h2>Activity review</h2>
       <p class="subtle">While you work in this tab, 15 minutes of held keys or repetitive pointer activity can alert the admins. This does not reduce your hours. The detector ignores text fields and never records keys, typed content or screenshots.</p>
       ${data.shiftDistanceEnabled && current.status === 'Working' ? `<section class="panel"><h2>Phone distance check</h2>
-        <p>On your laptop, pair the SFL companion app to share location during work. Keep this tab visible. Breaks and logout end pairing. Your manager sees review times when the devices stay over 15 m apart for 5 minutes.</p>
+        <p>Pair SFL Companion to share location during work, including when your phone is locked. Keep this laptop tab visible. Your manager sees the distance status, timer and review times after 5 minutes beyond 15 m. Breaks and logout end pairing.</p>
         <button type="button" class="secondary" id="distance-toggle">${distanceRun ? 'Stop sharing' : 'Pair phone'}</button>
         <p role="status" id="distance-state">${esc(distanceRun?.text || '')}</p></section>` : ''}
       <div id="pattern-reviews" aria-live="polite">${reviewDetails(current, true)}</div>
@@ -475,6 +475,19 @@ function officeNetworkLabel(status) {
   return '';
 }
 
+function distanceClock(start) {
+  const seconds = Math.max(0, Math.floor((Date.now() - start) / 1000));
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(n => String(n).padStart(2, '0')).join(':');
+}
+function distanceCell(agent) {
+  const state = agent.phoneDistance;
+  if (!state) return '<small>' + (agent.status === 'Working' ? 'Not paired' : '—') + '</small>';
+  return `<div data-distance-expiry="${state.expires ?? ''}">
+    <span class="${state.label === 'Time away' ? 'attendance-alert' : ''}">${esc(state.label)}</span>
+    ${state.start != null ? `<br><strong data-distance-start="${state.start}">${distanceClock(state.start)}</strong>` : ''}
+    </div>`;
+}
 function liveAttendance(agents, officeSite) {
   const order = ['Working', 'Screen inactivity', 'On break', 'Not started', 'Logged out', 'off', 'leave'];
   const statuses = {
@@ -497,7 +510,7 @@ function liveAttendance(agents, officeSite) {
         <dd>${counts.get(status) ?? 0}</dd></div>`).join('')}
       <div><dt>Avg. productive time</dt><dd>${average}</dd><small>Started shifts</small></div>
     </dl><div class="table-wrap board-table" role="region" aria-labelledby="live-attendance-title" tabindex="0">
-      <table><thead><tr><th scope="col">Agent</th><th scope="col">Status</th><th scope="col">Work location</th><th scope="col">Login location</th><th scope="col">Logout location</th></tr></thead>
+      <table><thead><tr><th scope="col">Agent</th><th scope="col">Status</th><th scope="col">Phone distance</th><th scope="col">Work location</th><th scope="col">Login location</th><th scope="col">Logout location</th></tr></thead>
       <tbody>${sorted.map(agent => `<tr>
         <th scope="row"><span class="board-agent-name">${esc(agent.name)}</span>
           <small>${esc(agent.city)} · ${esc(agent.id)}</small></th>
@@ -506,6 +519,7 @@ function liveAttendance(agents, officeSite) {
           ${(agent.timing ?? []).map(flag => '<br><span class="attendance-alert">' + esc(flag) + '</span>').join('')}
           ${agent.timing?.includes('Late login') ? '<br><small>' + esc(agent.lateReason || 'Reason pending') + '</small>' : ''}
           ${reviewDetails(agent)}</td>
+        <td>${distanceCell(agent)}</td>
         <td>${workModeLabel(agent.workMode)}${officeNetworkLabel(agent.officeNetwork)}</td>
         <td>${agent.workMode === 'home' && agent.start != null ? 'Home' :
           locationLabel(agent.loginLocation, agent.start, agent.workMode, officeSite)}</td>
@@ -939,7 +953,10 @@ async function refreshDashboard() {
       const live = document.querySelector('#live-attendance');
       if (live && JSON.stringify(data.liveAgents) !== JSON.stringify(view.liveAgents)) {
         view.liveAgents = data.liveAgents;
+        const offset = live.querySelector('.board-table')?.scrollLeft ?? 0;
         live.innerHTML = liveAttendance(data.liveAgents, data.officeSite);
+        const table = live.querySelector('.board-table');
+        if (table) table.scrollLeft = offset;
       }
       if (approvals.isConnected && JSON.stringify(data.pendingAgents) !== JSON.stringify(view.pendingAgents)) {
         view.pendingAgents = data.pendingAgents;
@@ -1054,6 +1071,15 @@ window.addEventListener('pagehide', () => {
 });
 window.addEventListener('pageshow', syncScreenInactivity);
 setInterval(() => {
+  for (const cell of document.querySelectorAll('[data-distance-expiry]')) {
+    if (cell.dataset.distanceExpiry && Date.now() >= Number(cell.dataset.distanceExpiry)) {
+      cell.textContent = 'No recent reading';
+      cell.removeAttribute('data-distance-expiry');
+    } else {
+      const timer = cell.querySelector('[data-distance-start]');
+      if (timer) timer.textContent = distanceClock(Number(timer.dataset.distanceStart));
+    }
+  }
   const left = document.querySelector('#work-left');
   if (left && !document.hidden && view?.current?.shiftProgress) {
     left.textContent = workCountdown(view.current, performance.now() - lastProgressUpdate);

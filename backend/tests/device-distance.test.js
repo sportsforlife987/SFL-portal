@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compareDevices } from '../src/services/device-distance.js';
+import { compareDevices, distanceStatus } from '../src/services/device-distance.js';
+
+test('manager timer requires fresh readings and a confirmed five-minute interval', () => {
+  const pair = { secret: 'private', fix: { at: 300000 }, phoneAt: 300000,
+    separation: { start: 0, last: 280000 } };
+  assert.deepEqual(distanceStatus(pair, 301000), { label: 'Over 15 m', start: 0, expires: 345000 });
+  pair.separation.last = 300000;
+  assert.equal(distanceStatus(pair, 301000).label, 'Time away');
+  assert.deepEqual(distanceStatus(pair, 345000), { label: 'No recent reading' });
+  assert.equal(distanceStatus({ ...pair, test: true }, 301000), undefined);
+});
 
 function setup() {
   const shift = { start: 0, breaks: [] };

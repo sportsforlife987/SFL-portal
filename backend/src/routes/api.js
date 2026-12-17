@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { compareDevices } from '../services/device-distance.js';
+import { compareDevices, distanceStatus } from '../services/device-distance.js';
 import { credentials, matches } from '../models/store.js';
 import { at, dayOf, validDay } from '../utils/time.js';
 import { breakTypes, changeStatus, recordScreenTracking, summarize } from '../services/attendance.js';
@@ -128,7 +128,7 @@ function correct(record, input, now) {
 
 export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
   { secureCookies = process.env.SECURE_COOKIES === '1', managerEmail = process.env.MANAGER_EMAIL,
-    shiftDistanceEnabled = process.env.SHIFT_DISTANCE_ENABLED === '1' } = {}) {
+    shiftDistanceEnabled = process.env.SHIFT_DISTANCE_ENABLED !== '0' } = {}) {
   const now = Date.now();
   const today = dayOf(now);
   const route = url.pathname;
@@ -258,6 +258,8 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     const { officeNetwork: _officeNetwork, patternSession: _session, ...currentSummary } =
       summarize(current, now, { includeProgress: true });
     const agents = teamAccess ? state.users.filter(item => item.role === 'agent' && !pendingApproval(item)) : [];
+    const pairs = new Map(Object.values(state.sessions).filter(s => s.expires > now &&
+      s.distance?.day === today && !s.distance.test).map(s => [s.id, s.distance]));
     return json(res, {
       user: safeUser(user), today, trial: state.trial, current: currentSummary, rows, officeSite, shiftDistanceEnabled,
       agents: agents.map(safeUser),
@@ -269,6 +271,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
           timing: flags.filter(flag => ['Late login', 'Early logout'].includes(flag)),
           activityReviews: record.activityReviews,
           distanceReviews: record.distanceReviews,
+          phoneDistance: status === 'Working' ? distanceStatus(pairs.get(id), now) : undefined,
           lateReason: record.lateReason, end: record.end, logoutLocation: workMode === 'office' ? logoutLocation : undefined,
           start: record.start, loginLocation: workMode === 'office' ? loginLocation : undefined,
           officeNetwork: record.officeNetwork };

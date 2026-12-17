@@ -1,5 +1,16 @@
 import { distanceMetres } from './location-labels.js';
 
+export function distanceStatus(pair, now) {
+  if (!pair || pair.test) return;
+  if (!pair.secret) return pair.until > now ? { label: 'Pairing' } : undefined;
+  const expires = Math.min(pair.fix.at, pair.phoneAt ?? 0) + 45000;
+  if (now >= expires) return { label: 'No recent reading' };
+  const run = pair.separation;
+  if (!run) return { label: pair.status, expires };
+  return { label: run.last - run.start >= 300000 ? 'Time away' : 'Over 15 m',
+    start: run.start, expires };
+}
+
 // Only the latest laptop fix is needed. Never add device coordinates to a review.
 export function compareDevices(pair, point, now, shift) {
   const fix = pair.fix;
