@@ -1,4 +1,5 @@
 import { monitorPatterns } from './activity-patterns.js';
+import { proximityClient } from './proximity.js';
 import { shiftProgress, workCountdown } from './shift-progress.js';
 
 const app = document.querySelector('#app');
@@ -80,10 +81,34 @@ const option = (value, label = value) => '<option value="' + esc(value) + '">' +
 let range = {};
 let view;
 let distanceRun;
+const proximity = proximityClient();
+function bluetoothControls() {
+  const supported = !!navigator.bluetooth?.requestDevice;
+  return `<div class="stack">
+    <small>Bluetooth checks are optional. Enable Bluetooth checks in SFL Shift, then connect your phone here. A connection helps identify GPS errors. It cannot measure an exact distance.</small>
+    <div class="row">
+      ${supported ? '<button type="button" class="secondary" id="connect-ble">Connect Bluetooth</button>' :
+        '<small>Bluetooth needs a supported browser such as desktop Chrome or Edge.</small>'}
+      <button type="button" class="secondary" id="forget-ble" hidden>Use GPS only</button>
+      ${distanceTest && 'IdleDetector' in window ? '<button type="button" class="secondary" id="test-activity">Enable activity check</button>' : ''}
+    </div><small id="radio-state" role="status"></small></div>`;
+}
+function showRadio(text) {
+  const info = document.querySelector('#radio-state');
+  if (!info) return;
+  const active = !!distanceRun;
+  const choose = document.querySelector('#connect-ble');
+  if (choose) choose.disabled = !active;
+  document.querySelector('#forget-ble').hidden = !active || !proximity.enabled();
+  info.textContent = text || (!active ? 'Start sharing to connect Bluetooth.' :
+    !proximity.enabled() ? 'GPS only' : distanceRun.radio || 'Checking Bluetooth…');
+}
 let pausedShift;
 function startDistance() {
   if (distanceRun) return;
   distanceRun = { day: view.today, text: 'Getting laptop location…' };
+  distanceRun.restore = proximity.restore(view.user.id);
+  showRadio();
   distanceRun.timer = setInterval(laptopCheck, 20000, distanceRun);
   const toggle = document.querySelector('#distance-toggle');
   if (toggle) toggle.textContent = 'Stop sharing';
@@ -96,9 +121,12 @@ function stopDistance() {
   if (!distanceRun) return;
   clearInterval(distanceRun.timer);
   distanceRun = undefined;
+  proximity.stop();
+  showRadio();
   void request('device-distance', { action: 'stop' }).catch(() => {});
 }
 window.addEventListener('pagehide', () => {
+  proximity.stop();
   if (!distanceRun) return;
   clearInterval(distanceRun.timer);
   distanceRun = undefined;
@@ -108,10 +136,17 @@ async function laptopCheck(run) {
   if (run.busy || document.hidden || run !== distanceRun) return;
   run.busy = true;
   try {
-    const location = await captureLocation();
+    await run.restore;
+    if (run !== distanceRun) return;
+    const [location, bluetooth] = await Promise.all([captureLocation(), proximity.sample(screenTrackingState())]);
     if (run !== distanceRun) return;
     const result = await request('device-distance', { action: run.started ? 'update' : 'start',
-      day: run.day, location, at: location.timestamp, test: distanceTest });
+      day: run.day, location, at: location.timestamp, test: distanceTest, bluetooth });
+    if (run !== distanceRun) return;
+    proximity.confirm(result.bluetooth);
+    run.radio = result.bluetooth ? 'Bluetooth · ' + result.bluetooth + ' · Laptop ' + result.activity +
+      (result.activity === 'unknown' ? ' · Enable activity detection to verify away time.' : '') : '';
+    showRadio();
     run.started = true;
     run.text = result.status;
     if (distanceTest && result.lastReading) {
@@ -150,6 +185,7 @@ const resetPatterns = monitorPatterns(
 );
 
 async function syncScreenInactivity() {
+  if (distanceTest) return;
   const current = view?.user.role === 'agent' && view.current;
   if (!idleDetector || !current || current.start == null || current.end != null || idleUpdatePending) return;
   const state = screenTrackingState();
@@ -188,6 +224,11 @@ async function startScreenInactivity(askPermission = false) {
     idleDetector = detector;
     detector.addEventListener('change', syncScreenInactivity, { signal: controller.signal });
     document.querySelector('#enable-screen-inactivity')?.setAttribute('hidden', '');
+    if (distanceTest) {
+      document.querySelector('#test-activity')?.setAttribute('hidden', '');
+      if (distanceRun) void laptopCheck(distanceRun);
+      return;
+    }
     updateShiftTimers(view.current);
     void syncScreenInactivity();
   } catch {
@@ -324,7 +365,7 @@ function reviewDetails(row, employee = false) {
   const labels = { held: 'Held key', click: 'Repeated clicks', motion: 'Repeated pointer movements' };
   const away = (row.distanceReviews ?? []).map(item => `<div class="pattern-review">
     <strong class="attendance-alert">Time away · Needs review</strong>
-    <p>${time(item.start)}–${time(item.end)} IST · The estimated distance between the phone and laptop exceeded 15 m for at least 5 minutes.</p>
+    <p>${time(item.start)}–${time(item.end)} IST · The estimated distance between the phone and laptop exceeded 15 m for at least 5 minutes.${item.bluetoothConfirmed ? ' Bluetooth disconnected and laptop inactive.' : ''}</p>
   </div>`).join('');
   return away + (row.activityReviews ?? []).map(item => `<div class="pattern-review">
     <span class="attendance-alert">Needs review</span>
@@ -444,7 +485,8 @@ function agentDashboard(data) {
       <p class="subtle">While you work in this tab, 15 minutes of held keys or repetitive pointer activity can alert the admins. This does not reduce your hours. The detector ignores text fields and never records keys, typed content or screenshots.</p>
       ${data.shiftDistanceEnabled && current.status === 'Working' ? `<section class="panel"><h2>Phone distance check</h2>
         ${data.devices?.here ? `<p>Automatic checks pause during breaks and after logout. Keep this tab visible and SFL Shift enabled on your phone.</p>
-        <button type="button" class="secondary" id="distance-toggle">${distanceRun ? 'Stop sharing' : 'Resume sharing'}</button>` :
+        <button type="button" class="secondary" id="distance-toggle">${distanceRun ? 'Stop sharing' : 'Resume sharing'}</button>
+        ${bluetoothControls()}` :
         '<p>To enable automatic checks, open the account menu and choose Pair devices.</p>'}
         <p role="status" id="distance-state">${esc(distanceRun?.text || '')}</p></section>` : ''}
       <div id="pattern-reviews" aria-live="polite">${agentReviews(current)}</div>
@@ -506,6 +548,7 @@ function distanceCell(agent) {
   if (!state) return ((agent.status === 'Working' ? '<div>Not paired</div>' : '') + total) || '—';
   return `<div data-distance-expiry="${state.expires ?? ''}">
     <span class="${state.label === 'Time away' ? 'attendance-alert' : ''}">${esc(state.label)}</span>
+    ${state.bluetooth ? '<br><small>Bluetooth · ' + esc(state.bluetooth) + '<br>Laptop · ' + esc(state.activity) + '</small>' : ''}
     ${state.start != null ? `<br><strong data-distance-start="${state.start}">${distanceClock(state.start)}</strong>` : ''}
     </div>${total}`;
 }
@@ -859,9 +902,12 @@ async function load() {
         <p>Test for up to 30 minutes without changing attendance. This replaces an active distance check.</p>
         <p>Use Pair devices in the account menu first. Keep this tab visible, enable SFL Shift, then lock your phone.</p>
         <button type="button" id="distance-toggle">Start test</button>
+        ${bluetoothControls()}
         <p role="status" id="distance-state">Ready to test</p>
         <small>Readings must show more than 15 metres of separation for 300 seconds after allowing for location accuracy.</small>
         <a href="/">Return to attendance</a></section>`;
+      showRadio();
+      void startScreenInactivity();
       return;
     }
     const heading = view.user.role === 'manager' ? managerDashboard(view) :
@@ -880,6 +926,7 @@ async function load() {
           pausedShift !== view.current.start) startDistance();
       void startScreenInactivity();
       void syncScreenInactivity();
+      showRadio();
     }
   } catch (error) {
     if (error.status === 401) signIn();
@@ -991,6 +1038,27 @@ document.addEventListener('click', async event => {
   const tab = event.target.closest('[data-manager-tab]');
   if (tab) {
     selectManagerTab(tab);
+    return;
+  }
+  if (event.target.id === 'connect-ble' && distanceRun) {
+    try {
+      await proximity.choose();
+      showRadio('Checking the selected phone…');
+      if (distanceRun) void laptopCheck(distanceRun);
+    } catch (error) {
+      showRadio(error.name === 'NotFoundError' ? 'No phone selected. Check that SFL Shift shows Bluetooth ready.' :
+        'Bluetooth unavailable. Check browser permissions and both Bluetooth switches.');
+    }
+    return;
+  }
+  if (event.target.id === 'forget-ble' && distanceRun) {
+    proximity.disable();
+    showRadio();
+    void laptopCheck(distanceRun);
+    return;
+  }
+  if (event.target.id === 'test-activity') {
+    await startScreenInactivity(true);
     return;
   }
   if (event.target.id === 'distance-toggle') {
@@ -1250,6 +1318,7 @@ function updateShiftTimers(current) {
 }
 
 window.addEventListener('pagehide', () => {
+  if (distanceTest) return;
   const current = view?.user.role === 'agent' && view.current;
   if (!idleDetector || !current || current.start == null || current.end != null) return;
   const payload = new Blob([JSON.stringify({ day: view.today, state: 'closed', tabId: trackingTabId })],

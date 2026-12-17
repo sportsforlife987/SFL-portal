@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { distanceStatus } from '../services/device-distance.js';
+import { distanceStatus, updateProximity } from '../services/device-distance.js';
 import { browserKey, isRegistered, deviceState, setupDevice, claimPhone, phoneUpdate } from '../services/device-registration.js';
 import { credentials, matches } from '../models/store.js';
 import { at, dayOf, validDay } from '../utils/time.js';
@@ -310,10 +310,15 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       requireInput(Boolean(pair.test) === testing && (!testing || now < pair.test.start + 30 * 60000),
         'Test ended. Pair again to start another test.', 409);
       requireInput(!pair.fix || input.at > pair.fix.at, 'Fresh reading required.');
-      if (pair.fix && input.at - pair.fix.at > 45000) delete pair.separation;
+      if (pair.fix && input.at - pair.fix.at > 45000) {
+        delete pair.separation;
+        delete pair.candidate;
+      }
       pair.fix = { ...point, at: input.at };
+      updateProximity(pair, input, now);
       const fresh = pair.phoneAt >= now - 45000;
-      return { status: fresh ? pair.status : 'Waiting for SFL Shift on your phone',
+      return { status: fresh ? pair.status ?? 'Checking location' : 'Waiting for SFL Shift on your phone',
+        bluetooth: pair.bluetooth, activity: pair.bluetooth ? pair.activity : undefined,
         ...(testing && fresh ? { phoneAccuracy: pair.phoneAccuracy, lastReading: pair.phoneAt,
           seconds: pair.separation ? Math.floor((pair.separation.last - pair.separation.start) / 1000) : 0 } : {}) };
     }));

@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { credentials, matches } from '../models/store.js';
-import { compareDevices } from './device-distance.js';
+import { compareDevices, proximityProof } from './device-distance.js';
 
 // Only used until the manager rotates the setup code. Never sent to clients.
 const initialVerifier = {"salt":"d79bd979c96510d6b676cb6016d6b2b3","hash":"17efe6545aec7686efb27115b8e97092d53a516e7a21bf6f9c2cc0494d5696d1e52c176f67bafa8ecce81c386b63eda30f7baf75b3c10ad8e663c629b43f91a8"};
@@ -88,12 +88,17 @@ export function phoneUpdate(data, input, today, now, validate, enabled) {
   const ready = Boolean(enabled && pair && now - pair.fix.at <= 45000 &&
     (!pair.test || now < pair.test.start + 1800000) && shift?.start != null &&
     shift.end == null && !shift.breaks.some(b => b.end == null));
-  if (input.action === 'status' || !ready) return { active: ready };
+  if (input.action === 'status' || !ready) return ready ?
+    { active: true, bluetoothProof: proximityProof(pair, now) } : { active: false };
   const point = validate(input.location);
   check(Number.isFinite(input.at) && input.at > (pair.phoneAt ?? 0) && Math.abs(now - input.at) <= 30000,
     'Fresh reading required.', 400);
-  if (input.at - pair.phoneAt > 45000) delete pair.separation;
+  if (input.at - pair.phoneAt > 45000) {
+    delete pair.separation;
+    delete pair.candidate;
+  }
   pair.phoneAt = input.at;
+  pair.radioReady = input.bluetoothReady === true;
   pair.status = compareDevices(pair, point, now, shift);
   if (pair.test) pair.phoneAccuracy = Math.ceil(point.accuracy);
   return { status: pair.status };
