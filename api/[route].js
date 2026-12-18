@@ -47,8 +47,8 @@ function storeForDeployment() {
   return storePromise;
 }
 
-async function deliverMail(store, maximum) {
-  for (let index = 0; index < maximum; index++) {
+async function deliverMail(store, maximum, deadline = Infinity) {
+  for (let index = 0; index < maximum && Date.now() < deadline; index++) {
     if (!await deliverAdminMail(store, mail)) break;
   }
 }
@@ -58,6 +58,7 @@ async function handler(request) {
   const headers = new Headers({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
   try {
     if (url.pathname === '/api/mail-cron') {
+      const deadline = Date.now() + 35000;
       const secret = process.env.CRON_SECRET;
       if (request.method !== 'GET' || !secret || request.headers.get('authorization') !== 'Bearer ' + secret) {
         return new Response(null, { status: 401, headers });
@@ -67,7 +68,7 @@ async function handler(request) {
       await enqueueDailyAttendance(store, mail);
       await enqueueWeeklyAttendance(store, mail);
       await checkActiveShifts(store, mail);
-      await deliverMail(store, 4);
+      await deliverMail(store, mail.provider === 'gmail' ? 50 : 4, deadline);
       return new Response(null, { status: 204, headers });
     }
     const store = await storeForDeployment();

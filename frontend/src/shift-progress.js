@@ -14,6 +14,7 @@ function breakdown(p) {
     ['work', 'Work', p.productiveMs], ['rest', 'Breaks', p.breakMs],
     ['idle', 'Inactive', p.inactivityMs], ['gap', 'Untracked', p.untrackedMs]
   ];
+  if (p.awayOnlyMs) parts.push(['away', 'Away only', p.awayOnlyMs]);
   const total = parts.reduce((sum, part) => sum + part[2], 0);
   let x = 0;
   const bars = parts.map(([kind, , ms]) => {

@@ -1,10 +1,12 @@
+import { managerFactor, audit } from '../services/security.js';
+import { teamTrends } from '../services/team-trends.js';
 import { randomBytes } from 'node:crypto';
 import { distanceStatus, updateProximity } from '../services/device-distance.js';
 import { browserKey, isRegistered, deviceState, setupDevice, claimPhone, phoneUpdate } from '../services/device-registration.js';
 import { credentials, matches } from '../models/store.js';
 import { at, dayOf, validDay } from '../utils/time.js';
 import { breakTypes, changeStatus, recordScreenTracking, summarize } from '../services/attendance.js';
-import { enqueueAgentNotification, enqueueRegistration, enqueueTimeAlerts, enqueueEmergencyLogout, enqueueShiftLogin, enqueueShiftLogout } from '../services/admin-mail.js';
+import { registrationAttempt, signalAlerts, enqueueAgentNotification, enqueueRegistration, enqueueTimeAlerts, enqueueEmergencyLogout, enqueueShiftLogin, enqueueShiftLogout } from '../services/admin-mail.js';
 import { labelLocation, officeSite } from '../services/location-labels.js';
 import { enqueueBreakNotice, enqueueLateReason, enqueuePatternReview, notifyAdditionalDevice } from '../services/admin-mail.js';
 
@@ -157,7 +159,12 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       matches(input.password, account), 'Check your work email or username and password.', 401);
     requireInput(!pendingApproval(account), 'Your account is awaiting admin approval.', 403);
     const next = randomBytes(32).toString('hex');
-    await store.update(data => {
+    const result = await store.update(data => {
+      const current = data.users.find(u=>u.id===account.id && !u.removedAt && u.hash===account.hash);
+      requireInput(current && current.role===account.role, 'Account unavailable.',401);
+      const factor = current.role==='manager' ? managerFactor(data,current,input,now) : {};
+      if (factor.challenge || factor.error) return factor;
+      if (current.role==='manager') audit(data,current.id,'Manager sign-in',current.id,now);
       for (const [id, entry] of Object.entries(data.sessions)) {
         if (entry.expires <= now || id === token) delete data.sessions[id];
       }
@@ -167,11 +174,13 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       const others = Object.values(data.sessions).filter(entry => entry.id === account.id);
       if (adminMail && account.role === 'agent' && device && others.some(entry => entry.device !== device) &&
           !others.some(entry => entry.device === device)) notifyAdditionalDevice(data, adminMail, account, now);
-      data.sessions[next] = { id: account.id, expires: now + 24 * hour, device };
+      data.sessions[next] = { id: account.id, expires: now + 24 * hour, device, mfa:current.role==='manager' };
+      return factor;
     });
+    if (result.error || result.challenge) return json(res,result,result.status ?? 200);
     res.setHeader('Set-Cookie', 'system1=' + next + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400' +
       (secureCookies ? '; Secure' : ''));
-    return json(res, safeUser(account));
+    return json(res, {...safeUser(account), recoveryCodes:result.codes});
   }
   if (post && route === '/api/phone-distance') {
     const input = await body(req);
@@ -180,16 +189,21 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       const id = managerLogin && login === managerLogin ? 'manager' : login;
       requireInput(input.automatic === true && id && typeof input.pin === 'string' &&
         input.pin.length >= 8 && input.pin.length <= 128, 'Use the updated SFL Shift app and enter your setup code.', 401);
-      const result = await store.update(data => claimPhone(data, id, input.pin, now));
+      const result = await store.update(data => {
+        const result = claimPhone(data, id, input.pin, now);
+        if (result.error) registrationAttempt(data, adminMail, data.users.find(u => u.id === id), now);
+        return result;
+      });
       return json(res, result, result.error ? 401 : 200);
     }
     requireInput(typeof input.secret === 'string' && /^[a-f0-9]{64}$/.test(input.secret), 'Invalid pairing.', 401);
-    const update = data => phoneUpdate(data, input, today, now, shiftLocation, shiftDistanceEnabled);
+    const update = data => phoneUpdate(data, input, today, now, shiftLocation, shiftDistanceEnabled,
+      (agent, pair) => signalAlerts(data, adminMail, agent, pair, now));
     if (input.action === 'status') return json(res, update(state));
     return json(res, await store.update(update));
   }
   const browser = browserKey(req);
-  requireInput(user, 'Sign in to continue.', 401);
+  requireInput(user && (user.role !== 'manager' || session.mfa === true), 'Sign in to continue.', 401);
   if (req.method === 'GET' && route === '/api/pair-status') {
     const requestId = url.searchParams.get('request');
     requireInput(/^[a-f0-9]{32}$/.test(requestId ?? ''), 'Invalid request.');
@@ -198,7 +212,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     return json(res, { paired, waiting: pending?.requestId === requestId &&
       pending.browser === browser && pending.until > now });
   }
-  if (post && user.role === 'agent') {
+  if (post) {
     // A removal can revoke the session while this request waits for the database lock.
     const source = store;
     store = { ...source, update: change => source.update(data => {
@@ -218,11 +232,14 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     requireInput(validDay(from) && validDay(to) && from <= to, 'Choose a valid report date range.');
     const inTrial = day => !state.trial.live || day < state.trial.live;
     const totals = new Map();
-    const rows = Object.values(state.records)
+    const history = Object.values(state.records)
       .filter(row => teamAccess || row.id === user.id)
       .sort((a, b) => a.day.localeCompare(b.day) || a.id.localeCompare(b.id))
       .map(row => {
         const { emergencyLogout, correctionRequest, officeNetwork, patternSession, activityReviews, ...summary } = summarize(row, now);
+        if (user.role === 'management' && summary.distanceReviews) {
+          summary.distanceReviews = summary.distanceReviews.map(({start,end,bluetoothConfirmed}) => ({start,end,bluetoothConfirmed}));
+        }
         if (activityReviews && user.role !== 'management') summary.activityReviews = activityReviews;
         const trial = Boolean(inTrial(row.day));
         const month = row.id + '/' + row.day.slice(0, 7);
@@ -234,8 +251,8 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
         return { ...summary, ...(user.role === 'manager' && officeNetwork ? { officeNetwork } : {}),
           emergencyLogoutStatus: emergencyLogout?.status, trial, step: count ?
           Math.max(total, summary.flags.includes(findings[2]) ? 3 : 0) : 0 };
-      })
-      .filter(row => row.day >= from && row.day <= to)
+      });
+    const rows = history.filter(row => row.day >= from && row.day <= to)
       .reverse();
     const current = state.records[key(user.id, today)] ?? newRecord(user.id, today);
     const { officeNetwork: _officeNetwork, patternSession: _session, ...currentSummary } =
@@ -243,17 +260,44 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     const agents = teamAccess ? state.users.filter(item => item.role === 'agent' && !pendingApproval(item)) : [];
     const pairs = new Map(Object.values(state.sessions).filter(s => s.expires > now &&
       s.distance?.day === today && !s.distance.test).map(s => [s.id, s.distance]));
+    function health(account, row) {
+      if (!shiftDistanceEnabled || row.status !== 'Working') return;
+      if (!account.devices) return { connection: 'Not paired' };
+      const pair = pairs.get(account.id);
+      const state = distanceStatus(pair, now);
+      const fresh = state?.expires > now;
+      const since = Math.max(row.start, row.breaks.at(-1)?.end ?? 0, account.devices.approvedAt ?? 0);
+      return {
+        connection: fresh ? 'Connected' : now - since < 45000 ? 'Connecting' : 'Disconnected',
+        gps: fresh ? state.label : 'No fresh fix', bluetooth: fresh ? state.bluetooth : undefined,
+        battery: fresh ? pair.battery : null, last: pair?.phoneAt, awayStart: state?.start
+      };
+    }
     return json(res, {
       user: safeUser(user), today, trial: state.trial, current: currentSummary, rows, officeSite, shiftDistanceEnabled,
       devices: deviceState(user, browser),
+      security: user.role === 'manager' ? {
+        events: (state.securityEvents ?? []).slice(-150).reverse(),
+        devices: state.users.filter(u=>!u.removedAt && (u.devices || u.pendingDevices?.until > now))
+          .map(u=>({id:u.id,name:u.name,pairedAt:u.devices?.approvedAt,pending:u.pendingDevices?.until>now,
+            last:pairs.get(u.id)?.phoneAt}))
+      } : undefined,
+      health: health(user, currentSummary),
+      trends: user.role === 'manager' ? teamTrends(Object.values(state.records), history, today, now) : undefined,
       agents: agents.map(safeUser),
       formerAgents: teamAccess ? state.users.filter(item => item.removedAt && rows.some(row => row.id === item.id)).map(safeUser) : [],
-      liveAgents: user.role === 'manager' ? agents.map(({ id, name, city }) => {
+      liveAgents: user.role === 'manager' ? agents.map(account => {
+        const { id, name, city } = account;
         const record = state.records[key(id, today)] ?? newRecord(id, today);
         const { status, workMode, productiveMinutes, inactivityActive, loginLocation, logoutLocation, flags,
           distanceAwaySeconds } = summarize(record, now);
-        return { id, name, city, productiveMinutes, status: inactivityActive ? 'Screen inactivity' : status, workMode,
-          timing: flags.filter(flag => ['Late login', 'Early logout'].includes(flag)),
+        return { health: health(account, {...record, status}), id, name, city, productiveMinutes, status: inactivityActive ? 'Screen inactivity' : status, workMode,
+          timing: [
+            ...flags.filter(flag => ['Late login', 'Early logout'].includes(flag)),
+            ...(record.disposition === 'working' && record.start == null && now >= at(today,'10:10') ? ['Missing login'] : []),
+            ...(record.distanceReviews?.some(i => !i.explanation && i.end-i.start >= 900000) ? ['Extended unexplained time away'] : []),
+            ...(account.pairingWindow?.count >= 3 && account.pairingWindow.until > now ? ['Repeated pairing attempts'] : [])
+          ],
           activityReviews: record.activityReviews,
           distanceReviews: record.distanceReviews,
           distanceAwaySeconds,
@@ -279,7 +323,9 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
   if (route === '/api/register-device') {
     const result = await store.update(data => {
       requireInput(data.sessions[token]?.id === user.id, 'Sign in again.', 401);
-      return setupDevice(data, user.id, browser, res, secureCookies, now, input);
+      const result = setupDevice(data, user.id, browser, res, secureCookies, now, input);
+      if (input.action === 'register') registrationAttempt(data, adminMail, data.users.find(u => u.id === user.id), now);
+      return result;
     });
     return json(res, result, result.error ? 403 : 200);
   }
@@ -386,7 +432,9 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     requireInput(validDay(input.day) && Number.isSafeInteger(input.flaggedAt) && reason && reason.length <= 500,
       'Enter an explanation of up to 500 characters.');
     await store.update(data => {
-      const review = data.records[key(user.id, input.day)]?.activityReviews?.find(item => item.flaggedAt === input.flaggedAt);
+      const row = data.records[key(user.id, input.day)];
+      const review = input.kind === 'distance' ? row?.distanceReviews?.find(item => item.start === input.flaggedAt)
+        : row?.activityReviews?.find(item => item.flaggedAt === input.flaggedAt);
       requireInput(review && !review.explanation, 'No pending explanation for this activity.', 409);
       review.explanation = reason;
       review.explainedAt = now;
@@ -484,6 +532,29 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     return json(res, {});
   }
   requireInput(user.role === 'manager', 'Manager access required.', 403);
+  const managedStore = store;
+  store = {...managedStore, update: change => managedStore.update(data => {
+    const result = change(data);
+    const target = typeof input.id === 'string' ? input.id.slice(0,254) : 'Portal';
+    const operation = route.slice(5) + (route === '/api/review' ? ' · '+input.action :
+      ['approved','declined'].includes(input.decision) ? ' · '+input.decision : '');
+    audit(data,user.id,operation,target,now);
+    return result;
+  })};
+  if (route === '/api/revoke-device') {
+    await store.update(data=>{
+      const target = data.users.find(u=>u.id===input.id && !u.removedAt);
+      requireInput(target && (target.devices || target.pendingDevices), 'No device to revoke.',409);
+      delete target.devices;
+      delete target.pendingDevices;
+      for (const [key,s] of Object.entries(data.sessions)) {
+        if (s.id !== target.id) continue;
+        delete s.distance;
+        if (key !== token) delete data.sessions[key];
+      }
+    });
+    return json(res,{});
+  }
   if (route === '/api/remove-agent') {
     await store.update(data => {
       const agent = data.users.find(item => item.role === 'agent' && item.id === input.id && !pendingApproval(item));

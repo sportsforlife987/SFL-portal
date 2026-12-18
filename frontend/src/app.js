@@ -251,6 +251,16 @@ function message(text) {
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => { notice.textContent = ''; }, 7000);
 }
+const localPortal = ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
+function shiftDownload() {
+  const file = localPortal ? 'SFL-Shift-Local' : 'SFL-Shift';
+  const title = localPortal ? 'SFL Shift Local' : 'SFL Shift';
+  return `<div class="shift-download">
+    <img src="/${file}-QR.png" width="164" height="164" alt="Scan to get the Android app or open the website">
+    <a download href="/${file}.apk">Download ${title} for Android</a>
+    <small>${localPortal ? 'Use the same Wi-Fi. If your phone does not trust this laptop’s certificate, transfer the APK from this laptop by USB instead.' : 'Scan for the latest Android app and attendance website.'}</small>
+  </div>`;
+}
 function signIn(username = '', instruction = 'Use your individual attendance account.') {
   stopDistance();
   resetPatterns();
@@ -272,11 +282,12 @@ function signIn(username = '', instruction = 'Use your individual attendance acc
       <div class="row"><button>Sign in</button><button type="button" class="secondary" data-auth-view="register">Register as an agent</button></div>
     </form></section>
     <aside class="panel phone-install" aria-labelledby="phone-title">
-      <h2 id="phone-title">Get SFL Portal on your phone</h2>
-      <img src="/SFL-Portal-QR.png" width="205" height="205" alt="QR code for https://sfl-portal.vercel.app/">
-      <p class="subtle">Scan with your phone’s camera and open the link.</p>
+      <h2 id="phone-title">Get SFL on your phone</h2>
+      ${shiftDownload()}
+      <a href="https://sfl-portal.vercel.app/" target="_blank" rel="noopener">Open the live attendance website</a>
+      <details><summary>Save the website to your home screen</summary>
       <p><strong>Android</strong> · Tap Install app in Chrome.<br>
-      <strong>iPhone</strong> · In Safari, tap Share → Add to Home Screen.</p>
+      <strong>iPhone</strong> · In Safari, tap Share → Add to Home Screen.</p></details>
     </aside></div>`;
 }
 function register() {
@@ -364,8 +375,15 @@ function shiftActivity(current) {
 function reviewDetails(row, employee = false) {
   const labels = { held: 'Held key', click: 'Repeated clicks', motion: 'Repeated pointer movements' };
   const away = (row.distanceReviews ?? []).map(item => `<div class="pattern-review">
-    <strong class="attendance-alert">Time away · Needs review</strong>
+    <strong class="attendance-alert">Time away · ${item.explanation ? 'Explanation received' : 'Needs review'}</strong>
     <p>${time(item.start)}–${time(item.end)} IST · The estimated distance between the phone and laptop exceeded 15 m for at least 5 minutes.${item.bluetoothConfirmed ? ' Bluetooth disconnected and laptop inactive.' : ''}</p>
+    ${item.explanation ? '<p><strong>Employee explanation</strong><br>' + esc(item.explanation) + '</p>' :
+      employee ? `<form class="stack" data-api="explain-activity">
+        <input type="hidden" name="kind" value="distance">
+        <input type="hidden" name="day" value="${esc(row.day)}">
+        <input type="hidden" name="flaggedAt" value="${item.start}">
+        <label>Explain this time away<textarea name="reason" maxlength="500" required></textarea></label>
+        <button>Submit explanation</button></form>` : '<small>Awaiting explanation</small>'}
   </div>`).join('');
   return away + (row.activityReviews ?? []).map(item => `<div class="pattern-review">
     <span class="attendance-alert">Needs review</span>
@@ -470,7 +488,7 @@ function agentDashboard(data) {
         ${breakAction ? '<div class="row actions">' + breakAction + '</div>' : ''}
       </div>
       <div class="shift-detail">
-        <div id="shift-progress">${shiftProgress(current)}</div>
+        <div id="shift-notices" role="status">${shiftNotices(data)}</div><div id="device-health">${deviceHealth(data.health)}</div><div id="shift-progress">${shiftProgress(current)}</div>
         ${shiftActivity(current)}
       </div>
       <p class="subtle shift-note">Allow location access at login and logout. Office logouts outside the radius or without a location are flagged for review. Log out at 7:00 PM or later after completing 8 productive hours.</p>
@@ -484,7 +502,7 @@ function agentDashboard(data) {
     <section class="panel"><h2>Activity review</h2>
       <p class="subtle">While you work in this tab, 15 minutes of held keys or repetitive pointer activity can alert the admins. This does not reduce your hours. The detector ignores text fields and never records keys, typed content or screenshots.</p>
       ${data.shiftDistanceEnabled && current.status === 'Working' ? `<section class="panel"><h2>Phone distance check</h2>
-        ${data.devices?.here ? `<p>Automatic checks pause during breaks and after logout. Keep this tab visible and SFL Shift enabled on your phone.</p>
+        ${data.devices?.here ? `<p>Five continuous minutes of confirmed separation over 15 m count from the first reading. Overlapping idle time counts once. Checks pause during breaks and after logout. Keep this tab visible and SFL Shift enabled on your phone.</p>
         <button type="button" class="secondary" id="distance-toggle">${distanceRun ? 'Stop sharing' : 'Resume sharing'}</button>
         ${bluetoothControls()}` :
         '<p>To enable automatic checks, open the account menu and choose Pair devices.</p>'}
@@ -531,7 +549,7 @@ function officeNetworkLabel(status) {
 
 function agentReviews(current) {
   const total = current.distanceAwaySeconds ? '<p><strong>Distance away today · ' +
-    distanceDuration(current.distanceAwaySeconds) + '</strong></p>' : '';
+    distanceDuration(current.distanceAwaySeconds) + ' · Additional deduction ' + distanceDuration(current.awayOnlySeconds) + '</strong></p>' : '';
   return total + reviewDetails(current, true);
 }
 function distanceClock(start) {
@@ -545,15 +563,18 @@ function distanceCell(agent) {
   const state = agent.phoneDistance;
   const total = agent.distanceAwaySeconds || state ?
     '<small>Today · ' + distanceDuration(agent.distanceAwaySeconds) + '</small>' : '';
-  if (!state) return ((agent.status === 'Working' ? '<div>Not paired</div>' : '') + total) || '—';
+  if (!state) return total || (agent.health ? '' : '—');
   return `<div data-distance-expiry="${state.expires ?? ''}">
     <span class="${state.label === 'Time away' ? 'attendance-alert' : ''}">${esc(state.label)}</span>
     ${state.bluetooth ? '<br><small>Bluetooth · ' + esc(state.bluetooth) + '<br>Laptop · ' + esc(state.activity) + '</small>' : ''}
     ${state.start != null ? `<br><strong data-distance-start="${state.start}">${distanceClock(state.start)}</strong>` : ''}
     </div>${total}`;
 }
-function liveAttendance(agents, officeSite) {
-  const order = ['Working', 'Screen inactivity', 'On break', 'Not started', 'Logged out', 'off', 'leave'];
+function liveAttendance(agents, officeSite, trends) {
+  // Treat confirmed separation as one live state across every dashboard view.
+  agents = agents.map(agent => agent.phoneDistance?.label === 'Time away'
+    ? { ...agent, status: 'Distance away' } : agent);
+  const order = ['Working', 'Distance away', 'Screen inactivity', 'On break', 'Not started', 'Logged out', 'off', 'leave'];
   const statuses = {
     'Screen inactivity': 'Inactive', 'Not started': 'Not logged in',
     off: 'Rostered day off', leave: 'Approved leave'
@@ -566,14 +587,16 @@ function liveAttendance(agents, officeSite) {
   const average = started.length ? duration(Math.round(started.reduce((sum, agent) =>
     sum + agent.productiveMinutes, 0) / started.length)) : '—';
   const summary = [['Working', 'Working'], ['On break', 'On break'], ['Screen inactivity', 'Inactive'],
-    ['Not started', 'Not logged in'], ['leave', 'Approved leave'], ['off', 'Rostered off'], ['Logged out', 'Logged out']];
+    ['Distance away', 'Distance away'], ['Not started', 'Not logged in'], ['leave', 'Approved leave'], ['off', 'Rostered off'], ['Logged out', 'Logged out']];
   return `<div class="board-heading"><h2 id="live-attendance-title">Today’s agents</h2>
     <span class="board-total">Total agents · ${agents.length} · Updates every 5 seconds</span></div>
     ${sorted.length ? `<dl class="board-summary" aria-label="Current shift status totals">
       ${summary.map(([status, label]) => `<div><dt><span class="board-dot" data-status="${status}"></span>${label}</dt>
         <dd>${counts.get(status) ?? 0}</dd></div>`).join('')}
+      <div><dt>Disconnected</dt><dd>${agents.filter(a => a.health?.connection === 'Disconnected').length}</dd></div>
+      <div><dt>WFH today</dt><dd>${agents.filter(a => a.workMode === 'home' && a.start != null).length}</dd></div>
       <div><dt>Avg. productive time</dt><dd>${average}</dd><small>Started shifts</small></div>
-    </dl><div class="table-wrap board-table" role="region" aria-labelledby="live-attendance-title" tabindex="0">
+    </dl>${charts(agents,trends)}<div class="table-wrap board-table" role="region" aria-labelledby="live-attendance-title" tabindex="0">
       <table><thead><tr><th scope="col">Agent</th><th scope="col">Status</th><th scope="col">Phone distance</th><th scope="col">Work location</th><th scope="col">Login location</th><th scope="col">Logout location</th></tr></thead>
       <tbody>${sorted.map(agent => `<tr>
         <th scope="row"><span class="board-agent-name">${esc(agent.name)}</span>
@@ -583,7 +606,7 @@ function liveAttendance(agents, officeSite) {
           ${(agent.timing ?? []).map(flag => '<br><span class="attendance-alert">' + esc(flag) + '</span>').join('')}
           ${agent.timing?.includes('Late login') ? '<br><small>' + esc(agent.lateReason || 'Reason pending') + '</small>' : ''}
           ${reviewDetails(agent)}</td>
-        <td>${distanceCell(agent)}</td>
+        <td>${distanceCell(agent)}${deviceHealth(agent.health)}</td>
         <td>${workModeLabel(agent.workMode)}${officeNetworkLabel(agent.officeNetwork)}</td>
         <td>${agent.workMode === 'home' && agent.start != null ? 'Home' :
           locationLabel(agent.loginLocation, agent.start, agent.workMode, officeSite)}</td>
@@ -604,6 +627,7 @@ const managerTabs = [
   ['trial', 'Trial and go-live'],
   ['roster', 'Roster and exceptions'],
   ['accounts', 'Agent accounts'],
+  ['security', 'Security'],
   ['reports', 'Reports']
 ];
 
@@ -661,7 +685,7 @@ function managerDashboard(data) {
           role="img" aria-label="New updates" hidden></span>` : ''}
       </button>`).join('')}
     </div>
-    <section class="panel" ${managerPanel('overview')}><div id="live-attendance">${liveAttendance(data.liveAgents, data.officeSite)}</div></section>
+    <section class="panel" ${managerPanel('overview')}><div id="live-attendance">${liveAttendance(data.liveAgents, data.officeSite, data.trends)}</div></section>
     <section class="panel" ${managerPanel('registrations')}><div id="pending-registrations">${pendingRegistrations(data.pendingAgents)}</div></section>
     <section class="panel" ${managerPanel('emergency')}><div id="emergency-logout-requests">${emergencyLogoutRequests(data)}</div></section>
     <section class="panel" ${managerPanel('corrections')}><div id="correction-requests">${managerCorrections(data)}</div></section>
@@ -705,6 +729,7 @@ function managerDashboard(data) {
       <button class="secondary" aria-label="Remove account for ${esc(user.id)}">Remove account</button>
     </form>`).join('') : '<p>No agent accounts yet.</p>'}
     </section>
+    <section class="panel" ${managerPanel('security')}><div id="security-view">${securityView(data.security)}</div></section>
     <div ${managerPanel('reports')}>${report(data)}</div>`;
 }
 
@@ -816,17 +841,45 @@ function correctionPanel({ current, today, correctionRequests }) {
   </form>`;
 }
 
+function pairingHelp() {
+
+  return `<details class="pair-help">
+    <summary><span aria-hidden="true">?</span> How to pair</summary>
+    <div class="pair-guide">
+      ${shiftDownload()}
+      <strong>Website → Android phone</strong>
+      <ol>
+        <li>Install the app above on your Android phone.</li>
+        <li>On your laptop, review the location consent and tick the box if you agree. Select <b>Start pairing</b>.</li>
+        <li>Keep the waiting screen open. It shows your username and a one-time pairing code.</li>
+      </ol>
+      <strong>Android phone → Website</strong>
+      <ol>
+        <li>Open <b>${localPortal ? 'SFL Shift Local' : 'SFL Shift'}</b>. If you started on your phone, first open your laptop’s account menu and choose <b>Pair devices</b>.</li>
+        <li>Within 10 minutes, enter the displayed username and one-time code. Tap <b>Pair and enable automatic checks</b>.</li>
+        <li>Allow precise location and notifications. Check for <b>Phone paired</b> on the laptop.</li>
+      </ol>
+      <p><b>Still waiting?</b> Check both internet connections and your username. If the request expired, reopen Pair devices and start again.</p>
+    </div>
+  </details>`;
+}
+
 function deviceSetup(data) {
   const devices = data.devices ?? {};
   return `<form class="stack" data-api="register-device">
     <p>${devices.here ? 'This browser is registered.' : devices.registered ? 'A different browser is registered.' : 'Set up SFL Shift on your Android phone.'}
-      ${devices.registered ? 'Completing a new pairing disconnects the previous pair.' : ''}</p>
+    </p>
     <input type="hidden" name="action" value="register">
-    <label>Setup code<input name="pin" type="password" autocomplete="off" minlength="8" maxlength="128" required></label>
-    <small>Enter the same code on this laptop first, then in SFL Shift on your phone.</small>
-    <label class="check"><input type="checkbox" name="consent" value="yes" required>
-      I agree to automatic phone and laptop location checks during working shifts, including when my phone is locked. My manager sees distance status and time away. I can stop sharing.</label>
-    <button>Start pairing</button>
+    ${pairingHelp()}
+    ${devices.registered ? '<p>Revoke the old pairing in Security or ask your manager before replacing it.</p>' : `<small>Start pairing to get a one-time code valid for 10 minutes.</small>
+    <label class="check pair-consent">
+      <input type="checkbox" name="consent" value="yes" required>
+      <span><strong>I agree to automatic location checks</strong>
+        During working shifts, my phone and laptop share their locations, even when my phone is locked.
+        My manager can see my phone’s battery level, connection status, distance status and time away.
+        Confirmed time away reduces productive time. I can stop sharing at any time.</span>
+    </label>
+    <button>Start pairing</button>`}
   </form>`;
 }
 
@@ -836,15 +889,7 @@ function accountSettings(user) {
     <label>Theme on this device<select id="theme-choice">
       <option value="system">Use device setting</option><option value="light">Light</option><option value="dark">Dark</option>
     </select></label>
-    ${user.id === 'manager' && user.role === 'manager' ? `<details><summary>Change device registration code</summary>
-      <form class="stack" data-api="register-device">
-        <input type="hidden" name="action" value="rotate">
-        <label>Current code<input type="password" name="pin" autocomplete="off" maxlength="128" required></label>
-        <label>New code<input type="password" name="next" autocomplete="new-password" minlength="8" maxlength="128" required></label>
-        <label>Confirm new code<input type="password" name="confirm" autocomplete="new-password" minlength="8" maxlength="128" required></label>
-        <small>Existing devices stay connected. Pending pairing requests expire immediately.</small>
-        <button>Change registration code</button>
-      </form></details>` : ''}</div>`;
+    ${user.role === 'manager' ? '<p>Two-factor authentication is active. Manage paired devices in the Security tab.</p>' : ''}</div>`;
 }
 
 function closeAccount() {
@@ -985,7 +1030,7 @@ async function exportReport(period) {
   const dates = reportRange(period);
   const data = await request('dashboard?' + new URLSearchParams(dates));
   const values = [['Agent ID', 'Agent', 'City', 'From', 'Through', 'Productive minutes', 'Screen inactivity minutes',
-    'Untracked minutes', 'Distance away minutes',
+    'Untracked minutes', 'Distance away minutes', 'Additional away deduction minutes',
     'Missed shifts', 'Approved exceptions', 'Actions taken']];
   const rowsByAgent = new Map();
   for (const row of data.rows) {
@@ -1006,6 +1051,7 @@ async function exportReport(period) {
       Math.floor(rows.reduce((total, row) => total + (row.inactivitySeconds ?? 0), 0) / 60),
       Math.floor(rows.reduce((total, row) => total + (row.untrackedSeconds ?? 0), 0) / 60),
       Math.floor(rows.reduce((total, row) => total + (row.distanceAwaySeconds ?? 0), 0) / 60),
+      Math.floor(rows.reduce((total, row) => total + (row.awayOnlySeconds ?? 0), 0) / 60),
       rows.filter(row => row.flags.includes('Missed attendance')).length,
       approvals.join('\n'), actions.join('\n')]);
   }
@@ -1101,6 +1147,7 @@ document.addEventListener('submit', async event => {
   panelError.textContent = '';
   const data = Object.fromEntries(new FormData(form, event.submitter ?? undefined));
   if (form.dataset.api === 'explain-activity') data.flaggedAt = Number(data.flaggedAt);
+  if (form.dataset.api === 'revoke-device' && !confirm('Revoke pairing for ' + data.id + '? The phone will stop sharing and other sessions will be signed out.')) return;
   if (form.dataset.api === 'remove-agent' && !confirm('Remove ' + data.id +
     '? They will be signed out. This email can be used for a new account. Past attendance will stay separate in reports.')) return;
   const buttons = [...form.querySelectorAll('button[type="submit"], button:not([type])')];
@@ -1132,13 +1179,39 @@ document.addEventListener('submit', async event => {
         })).filter(item => item.start || item.end).sort((a, b) => a.start.localeCompare(b.start));
       }
       const result = await request(form.dataset.api, data);
+      if (form.dataset.api === 'revoke-device') message('Pairing revoked. The user can now sign in and pair again.');
+      if (form.dataset.api === 'sign-in' && result.challenge) {
+        const box=document.createElement('div');
+        box.className='stack';
+        box.innerHTML = result.setup ?
+          '<strong>Set up manager two-factor authentication</strong><p>In your authenticator app, add a time-based account named SFL Manager. Enter this private setup key within 10 minutes.</p><code class="factor-key"></code>' : '';
+        if (result.setup) {
+          box.querySelector('code').textContent=result.setup;
+          const nonce=document.createElement('input');
+          nonce.type='hidden'; nonce.name='nonce'; nonce.value=result.nonce;
+          box.append(nonce);
+        }
+        box.insertAdjacentHTML('beforeend','<label>Authenticator code'+(result.setup?'':' or recovery code')+'<input name="factor" autocomplete="one-time-code" maxlength="20" required></label><button type="button" class="secondary" data-auth-view="sign-in">Restart sign-in</button>');
+        form.querySelector('[name=id]').readOnly=true;
+        form.querySelector('.row').before(box);
+        form.querySelector('[name=factor]').focus();
+        return;
+      }
+      if (form.dataset.api === 'sign-in' && result.recoveryCodes) {
+        app.innerHTML='<section class="panel sign-in stack"><h1>Save your recovery codes</h1><p>Keep these private in a password manager. Each code works once with your password. They will only appear here once.</p><pre></pre><button type="button">I saved my codes</button></section>';
+        app.querySelector('pre').textContent=result.recoveryCodes.join('\n');
+        app.querySelector('button').addEventListener('click',()=>load(),{once:true});
+        return;
+      }
       if (form.dataset.api === 'register-device') {
         if (!form.isConnected || !panel.open) return;
         if (result.requestId) {
           content.innerHTML = `<p>On your Android phone, open SFL Shift and enter this portal username.</p>
-            <h2>${esc(result.id)}</h2><p>Enter the same setup code within 10 minutes, then tap <strong>Pair and enable automatic checks</strong>.</p>
-            <p role="status" id="pair-status">Waiting for your phone…</p>`;
+            <h2>${esc(result.id)}</h2><p>One-time code</p><h2 id="pair-secret">${esc(result.code)}</h2><p>Enter this code within 10 minutes, then tap <strong>Pair and enable automatic checks</strong>.</p>
+            <p role="status" id="pair-status">Waiting for your phone…</p>${pairingHelp()}`;
           const status = content.querySelector('#pair-status');
+          const secret = content.querySelector('#pair-secret');
+          setTimeout(()=>secret.remove(), 600000);
           const checkPair = async () => {
             if (!panel.open || !status.isConnected) return;
             try {
@@ -1151,6 +1224,7 @@ document.addEventListener('submit', async event => {
                 return;
               }
               if (!state.waiting) {
+                content.querySelector('#pair-secret')?.remove();
                 status.textContent = 'Pairing expired or cancelled. Reopen Pair devices to try again.';
                 return;
               }
@@ -1164,7 +1238,7 @@ document.addEventListener('submit', async event => {
           setTimeout(checkPair, 3000);
           return;
         }
-        message('Registration code changed. Existing devices remain paired.');
+
       }
       if (panel.contains(form)) panel.close();
       if (form.dataset.api === 'register') {
@@ -1192,6 +1266,10 @@ document.addEventListener('submit', async event => {
     await load();
   } catch (error) {
     if (form.dataset.api === 'register-device') form.reset();
+    if (form.dataset.api === 'sign-in' && form.elements.factor) {
+      form.elements.factor.value='';
+      form.elements.factor.focus();
+    }
     if (panel.open && panel.contains(form)) panelError.textContent = error.message;
     else message(error.message);
   }
@@ -1205,11 +1283,20 @@ async function refreshDashboard() {
     try {
       const data = await request('dashboard');
       if (!approvals.isConnected) return;
+      const security = document.querySelector('#security-view');
+      if (security && !security.querySelector('button:disabled') && JSON.stringify(data.security)!==JSON.stringify(view.security)) {
+        view.security=data.security;
+        security.innerHTML=securityView(data.security);
+      }
       const live = document.querySelector('#live-attendance');
-      if (live && JSON.stringify(data.liveAgents) !== JSON.stringify(view.liveAgents)) {
+      if (live && (JSON.stringify(data.liveAgents) !== JSON.stringify(view.liveAgents) ||
+          JSON.stringify(data.trends) !== JSON.stringify(view.trends))) {
+        view.trends = data.trends;
+        const offsets = [...live.querySelectorAll('.chart-columns')].map(el => el.scrollLeft);
         view.liveAgents = data.liveAgents;
         const offset = live.querySelector('.board-table')?.scrollLeft ?? 0;
-        live.innerHTML = liveAttendance(data.liveAgents, data.officeSite);
+        live.innerHTML = liveAttendance(data.liveAgents, data.officeSite, data.trends);
+        live.querySelectorAll('.chart-columns').forEach((el,i) => el.scrollLeft = offsets[i] ?? 0);
         const table = live.querySelector('.board-table');
         if (table) table.scrollLeft = offset;
       }
@@ -1245,6 +1332,10 @@ async function refreshDashboard() {
   document.querySelector('#final-hour').hidden = !heading.finalHour;
   try {
     const data = await request('dashboard');
+    const notices = document.querySelector('#shift-notices');
+    const health = document.querySelector('#device-health');
+    if (notices && notices.innerHTML !== shiftNotices(data)) notices.innerHTML = shiftNotices(data);
+    if (health) health.innerHTML = deviceHealth(data.health);
     const decision = data.current.emergencyLogout?.status;
     if (decision && decision !== 'pending' && decision !== view.current.emergencyLogout?.status) {
       message('Roopesh ' + decision + ' your emergency logout request.');
@@ -1254,12 +1345,17 @@ async function refreshDashboard() {
       data.current.correctionRequest?.status !== view.current.correctionRequest?.status ||
       data.current.workMode !== view.current.workMode || data.devices?.here !== view.devices?.here) return await load();
     const reviews = document.querySelector('#pattern-reviews');
-    if (reviews && (JSON.stringify(data.current.activityReviews) !== JSON.stringify(view.current.activityReviews) ||
+    if (reviews && !reviews.contains(document.activeElement) && (JSON.stringify(data.current.activityReviews) !== JSON.stringify(view.current.activityReviews) ||
       JSON.stringify(data.current.distanceReviews) !== JSON.stringify(view.current.distanceReviews))) {
+      const draftKey = form => (form.elements.kind?.value ?? 'activity') + form.elements.flaggedAt.value;
       const drafts = new Map([...reviews.querySelectorAll('form')].map(form =>
-        [form.elements.flaggedAt.value, form.elements.reason.value]));
+        [draftKey(form), form.elements.reason.value]));
       reviews.innerHTML = agentReviews(data.current);
-      for (const form of reviews.querySelectorAll('form')) form.elements.reason.value = drafts.get(form.elements.flaggedAt.value) ?? '';
+      for (const form of reviews.querySelectorAll('form')) form.elements.reason.value = drafts.get(draftKey(form)) ?? '';
+    }
+    if (reviews?.contains(document.activeElement)) {
+      data.current.activityReviews = view.current.activityReviews;
+      data.current.distanceReviews = view.current.distanceReviews;
     }
     view.current = data.current;
     updateShiftTimers(data.current);
@@ -1349,3 +1445,74 @@ setInterval(async () => {
   finally { polling = false; }
 }, 5_000);
 await load();
+
+function deviceHealth(h) {
+  if (!h) return '';
+  return `<div class="health-strip"><strong>${esc(h.connection)}</strong>
+    <small>GPS · ${esc(h.gps ?? 'Unavailable')} · Bluetooth · ${esc(h.bluetooth ?? 'Unavailable')}</small>
+    <small>Phone battery · ${h.battery == null ? 'Unavailable' : h.battery + '%'}
+    ${h.last ? ' · Last fix ' + time(h.last) + ' IST' : ''}</small></div>`;
+}
+
+function shiftNotices({current:c,health:h,today}) {
+  const notices = [];
+  const now = Date.now();
+  const start = Date.parse(today + 'T10:00:00+05:30');
+  if (c.disposition === 'working' && !c.start && now >= start-600000 && now < start)
+    notices.push('Your shift starts at 10 AM IST.');
+  const lunch = c.breaks.find(b => b.type === 'lunch' && b.end == null);
+  if (lunch && now >= lunch.start + 35*60000 && now < lunch.start + 40*60000)
+    notices.push('Lunch ends at ' + time(lunch.start + 40*60000) + ' IST.');
+  if (h?.bluetooth === 'Disconnected') notices.push('Bluetooth interrupted. Check your phone connection.');
+  if (h?.awayStart != null) notices.push('Distance-away timer started at ' + time(h.awayStart) + ' IST.');
+  if (c.productiveMinutes >= 480 && c.end == null) notices.push('You have completed 8 productive hours. Check your logout requirements.');
+  return notices.map(n => '<p class="attendance-alert">' + n + '</p>').join('');
+}
+
+function charts(agents, trends) {
+  if (!trends) return '';
+  const working = a => a.status === 'Working';
+  const bar = (label,n,max,display=n) => `<div class="metric-line"><span>${esc(label)}</span>
+    <progress aria-label="${esc(label)}" max="${max || 1}" value="${n}"></progress><b>${display}</b></div>`;
+  const city = name => {
+    const team = agents.filter(a => a.city?.toLowerCase() === name.toLowerCase());
+    const n = team.filter(working).length;
+    return bar(name,n,team.length,n+' / '+team.length);
+  };
+  const columns = (title,points,unit) => {
+    const max = Math.max(1,...points.map(p => p.value ?? 0));
+    return `<section><h4>${title}</h4><div class="chart-columns">${points.map(p => {
+      const value = p.value == null ? '—' : p.value.toFixed(1);
+      return `<div title="${p.label} · ${value} ${unit}"><small>${value}</small>
+        <svg viewBox="0 0 10 60" preserveAspectRatio="none" aria-hidden="true"><rect x="1" width="8"
+        y="${60-60*p.value/max}" height="${60*p.value/max}" rx="1"/></svg><small>${p.label}</small></div>`;
+    }).join('')}</div></section>`;
+  };
+  const days = trends.daily.map(d => ({label:d.day.slice(8)+'/'+d.day.slice(5,7),
+    value:d.completed ? d.minutes/d.completed/60 : null}));
+  return `<div class="team-charts"><section><h4>Live attendance</h4>
+    ${['Working','On break','Screen inactivity','Distance away','Not started'].map(s => bar(s,agents.filter(a => a.status === s).length,agents.length)).join('')}
+    </section><section><h4>Available now · by city</h4>${city('Mumbai')}${city('Pune')}
+      <small>Working agents excluding confirmed time away.</small></section>
+    ${columns('Hourly availability · average agents working (IST)',trends.hours.map(h => ({
+      label:String(h.hour).padStart(2,'0')+'h',value:h.available})), 'agents')}
+    ${columns('Last 7 days · average productive hours',days.slice(-7),'hours')}
+    ${columns('Last 30 days · average productive hours',days,'hours')}
+    <small>Completed shifts only. A dash means no completed shifts. Dates use DD/MM.</small></div>`;
+}
+
+function securityView(security) {
+  if (!security) return '';
+  const format = value => value ? esc(stamp.format(value))+' IST' : '—';
+  return `<h2>Paired devices</h2>
+    <p>Revoke a lost or replaced device before issuing a new pairing code. Revoking closes the user’s other sessions.</p>
+    ${security.devices.length ? security.devices.map(d=>`<form class="row" data-api="revoke-device">
+      <input type="hidden" name="id" value="${esc(d.id)}">
+      <p><strong>${esc(d.name)}</strong> · ${esc(d.id)}<br>
+      <small>${d.pending?'Pairing pending':'Paired '+format(d.pairedAt)} · Last reading this shift ${format(d.last)}</small></p>
+      <button class="secondary">Revoke pairing</button></form>`).join('') : '<p>No paired devices or pending requests.</p>'}
+    <h2>Security history</h2>
+    <small>Latest 150 events · Up to 5,000 retained</small>
+    <div class="table-wrap"><table><thead><tr><th>When</th><th>Account</th><th>Action</th><th>Target</th></tr></thead>
+    <tbody>${security.events.map(e=>`<tr><td>${format(e.at)}</td><td>${esc(e.actor)}</td><td>${esc(e.action)}</td><td>${esc(e.target)}</td></tr>`).join('')}</tbody></table></div>`;
+}

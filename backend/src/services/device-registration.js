@@ -1,9 +1,8 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { credentials, matches } from '../models/store.js';
 import { compareDevices, proximityProof } from './device-distance.js';
 
-// Only used until the manager rotates the setup code. Never sent to clients.
-const initialVerifier = {"salt":"d79bd979c96510d6b676cb6016d6b2b3","hash":"17efe6545aec7686efb27115b8e97092d53a516e7a21bf6f9c2cc0494d5696d1e52c176f67bafa8ecce81c386b63eda30f7baf75b3c10ad8e663c629b43f91a8"};
+import { audit } from './security.js';
 const digest = value => createHash('sha256').update(value).digest('hex');
 function check(ok, message, status = 409) {
   if (!ok) throw Object.assign(new Error(message), { status });
@@ -22,25 +21,14 @@ export function deviceState(user, key) {
 
 export function setupDevice(data, id, key, res, secure, now, input) {
   const user = data.users.find(u => u.id === id && !u.removedAt);
-  const rotate = input.action === 'rotate';
-  check(user && (!rotate || (user.id === 'manager' && user.role === 'manager')), 'Manager access required.', 403);
-  const attempts = user.deviceAttempts;
-  check(!attempts || now >= attempts.until || attempts.count < 5, 'Too many attempts. Try again in 15 minutes.', 429);
-  if (typeof input.pin !== 'string' || input.pin.length > 128 ||
-      !matches(input.pin, data.registrationVerifier ?? initialVerifier)) {
-    if (!attempts || now >= attempts.until) user.deviceAttempts = { count: 0, until: now + 900000 };
-    user.deviceAttempts.count++;
-    return { error: 'Incorrect registration code.' };
-  }
+  check(user, 'Sign in again.',401);
+  check(input.action === 'register' && input.consent === 'yes', 'Confirm automatic shift location sharing first.',400);
+  check(!user.devices, 'Ask your manager to revoke your existing pair before replacing it.',409);
+  if (!(user.codeWindow?.until > now)) user.codeWindow={count:0,until:now+900000};
+  check(user.codeWindow.count < 5,'Too many requests. Try again in 15 minutes.',429);
+  user.codeWindow.count++;
+  delete data.registrationVerifier;
   delete user.deviceAttempts;
-  if (rotate) {
-    check(typeof input.next === 'string' && input.next.length >= 8 && input.next.length <= 128 &&
-      input.next === input.confirm && input.next !== input.pin, 'Choose a different code of at least 8 characters and confirm it.', 400);
-    data.registrationVerifier = credentials(input.next);
-    for (const u of data.users) delete u.pendingDevices;
-    return { rotated: true };
-  }
-  check(input.action === 'register' && input.consent === 'yes', 'Confirm automatic shift location sharing first.', 400);
   if (!key) {
     const raw = randomBytes(32).toString('hex');
     res.setHeader('Set-Cookie','sfl_laptop=' + raw + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000' + (secure ? '; Secure' : ''));
@@ -49,16 +37,19 @@ export function setupDevice(data, id, key, res, secure, now, input) {
   check(!data.users.some(u => u.id !== id && !u.removedAt && u.devices?.browser === key),
     'This browser is linked to another account.');
   const requestId = randomBytes(16).toString('hex');
-  user.pendingDevices = { browser: key, requestId, attempts: 0, until: now + 600000 };
-  return { requestId, id: user.id };
+  const code=String(randomInt(10000000,100000000));
+  user.pendingDevices = { browser:key, requestId, verifier:credentials(code), attempts:0, until:now+600000 };
+  audit(data,id,'Pairing code issued',id,now);
+  return {requestId,id:user.id,code};
 }
 
 export function claimPhone(data, id, pin, now) {
   const user = data.users.find(u => !u.removedAt && u.id === id);
   const pending = user?.pendingDevices;
   const failure = { error: 'Check the account, setup code and pending laptop request.' };
-  check(pending?.requestId && pending.until > now, failure.error, 401);
-  if (!matches(pin, data.registrationVerifier ?? initialVerifier)) {
+  check(pending?.requestId && pending.verifier && pending.until > now, failure.error, 401);
+  if (!matches(pin, pending.verifier)) {
+    audit(data,id,"Pairing verification failed",id,now);
     if (++pending.attempts >= 5) delete user.pendingDevices;
     return failure;
   }
@@ -69,16 +60,18 @@ export function claimPhone(data, id, pin, now) {
   user.devices = { browser, requestId, phone: digest(value), approvedAt: now };
   delete user.pendingDevices;
   for (const s of Object.values(data.sessions)) if (s.id === user.id) delete s.distance;
+  audit(data,id,'Phone paired',id,now);
   return { secret: value };
 }
 
-export function phoneUpdate(data, input, today, now, validate, enabled) {
+export function phoneUpdate(data, input, today, now, validate, enabled, onReading) {
   const hash = digest(input.secret);
   const user = data.users.find(u => !u.removedAt && u.devices?.phone === hash);
   check(user, 'Pair again.', 401);
   const laptop = Object.values(data.sessions).find(s => s.id === user.id && s.expires > now &&
     s.distance?.auto && s.distance.day === today && s.distance.browser === user.devices.browser);
   if (input.action === 'stop') {
+    audit(data,user.id,'Phone unpaired',user.id,now);
     delete user.devices;
     if (laptop) delete laptop.distance;
     return { stopped: true };
@@ -98,8 +91,10 @@ export function phoneUpdate(data, input, today, now, validate, enabled) {
     delete pair.candidate;
   }
   pair.phoneAt = input.at;
+  pair.battery = Number.isInteger(input.battery) && input.battery >= 0 && input.battery <= 100 ? input.battery : null;
   pair.radioReady = input.bluetoothReady === true;
   pair.status = compareDevices(pair, point, now, shift);
+  if (!pair.test) onReading?.(user, pair);
   if (pair.test) pair.phoneAccuracy = Math.ceil(point.accuracy);
   return { status: pair.status };
 }

@@ -118,3 +118,27 @@ Use office-only egress ranges for `ATTENDANCE_OFFICE_NETWORKS`. Exclude egress s
 
 Office check-ins still require the location check. A VPN or proxy match is visible to the manager as **Needs review**, takes precedence over an office network match, and does not affect the shift or its totals. Work-from-home check-ins are excluded from network checks. Loopback and unmatched connections show **Office network unverified**. SFL-portal stores only the result and uses no external IP lookup.
 
+
+## Smart attendance and team overview
+
+New shift logins use merged time intervals. Confirmed separation over 15 m for five continuous minutes counts from the first qualifying reading through the latest confirmed reading. The CSV shows total distance-away minutes and the additional deduction after overlaps. Shifts started before this change retain their original calculation. A one-time explanation adds context for the manager and does not change totals.
+
+The overview reports WFH shifts started today, confirmed time away and paired devices without fresh readings during working time. These indicators can overlap shift statuses. Disconnected means the portal lacks a fresh pair of readings for 45 seconds, including when location sharing is stopped. It cannot establish the cause. Phone battery requires an updated Android SFL Shift build. Older clients show unavailable.
+
+Hourly availability divides productive minutes by elapsed minutes in each IST hour. For example, two agents working half an hour each contribute one available agent for a full hour. The 7- and 30-day charts average productive time across completed shifts for each date.
+
+Rostered working days trigger a reminder between 09:50 and 10:00 IST and a missing-login alert from 10:10 until 19:00. Lunch reminders start 35 minutes into a 40-minute lunch. New shifts also trigger an eight-hour milestone. Confirmed Bluetooth loss and the start of a separation timer generate employee alerts. Managers receive alerts for three pairing requests or failed codes in a 15-minute window and 15 continuous minutes of confirmed separation without an explanation. These alerts call for review.
+
+Dashboard notices require an open, refreshed dashboard. Employee email requires Gmail and an approved work address. Scheduled mail depends on the server or hosted job and can arrive late. The hosted daytime schedule runs more frequently and consumes additional GitHub Actions minutes.
+
+## Security update 1.4
+
+Existing manager sessions require a fresh sign-in. The first manager sign-in after upgrade requires the manager password and authenticator enrollment. Complete it promptly on a trusted computer. Add the displayed key manually to a time-based authenticator, enter the six-digit code and save all eight recovery codes privately. A recovery code can replace the authenticator code once, together with the password. Five incorrect verification attempts pause verification for 15 minutes. The local and production databases have separate enrollments. No authenticator seed or recovery code should be shared.
+
+Open Pair devices and confirm consent to obtain an eight-digit code for that account. It expires after ten minutes or five wrong attempts. A new request invalidates the previous code. Old shared codes no longer work. The manager can use Security to revoke a device or cancel pending pairing. This stops the phone credential and closes other sessions. The user must sign in again to pair a replacement. Security displays the latest 150 audit events from a maximum of 5,000. The log is stored with portal state, not in a separate tamper-resistant archive.
+
+Local APK downloads require TLS on port 3080. The native Android app trusts the laptop certificate for phone requests on port 3443. If Android's browser does not already trust that certificate, transfer the signed local APK by USB. Avoid overriding browser certificate warnings. Rebuild for a changed LAN address or certificate. The portal itself remains bound to loopback.
+
+### Offline advisory check
+
+Download the complete npm dataset from https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip to backend/data/npm-osv.zip. Keep all package metadata local. From the project root run python scripts/filter-osv.py and node scripts/offline-audit.cjs with the existing local semver library. The check compares lockfile versions against non-withdrawn npm advisory ranges. A nonzero exit code indicates findings or a failed scan. The archived Expo project has release guards for its unresolved advisories. The native APK uses the Android SDK and does not bundle Expo.

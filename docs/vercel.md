@@ -24,7 +24,7 @@ Deploy or redeploy after saving the variables. The hosted database starts empty.
 After confirming that the portal works, enable Gmail by adding the following Production variables and redeploying.
 
 - `ATTENDANCE_MAIL_PROVIDER=gmail`
-- Production includes Roopesh on admin alerts and daily and weekly reports. If another admin is configured, Roopesh receives a copy. `ATTENDANCE_ADMIN_COPY` allows an additional recipient. Duplicate addresses are suppressed and employee-only notices are excluded.
+- Production sends admin alerts and reports to Roopesh with Aditya copied. Employee-only notices go to the employee. The local server redirects all outgoing email to Aditya alone, including queued messages. These routes override admin recipient environment variables.
 - `ATTENDANCE_ADMIN_EMAIL=roopesh.kumar@sportsforlife.in`
 - `ATTENDANCE_MAIL_FROM=sportsforlife987@gmail.com`
 - `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, and `GMAIL_REFRESH_TOKEN`
@@ -40,7 +40,7 @@ In `sportsforlife987/SFL-portal`, open **Settings → Secrets and variables → 
 | `APP_URL` | The hosted production HTTPS URL, with no path. |
 | `CRON_SECRET` | The same secret set in Vercel. |
 
-The **Process attendance email queue** workflow calls the production endpoint every 30 minutes. GitHub may delay a scheduled run. Keep the repository private and monitor Actions minutes on the account. Start it manually once under **Actions → Process attendance email queue → Run workflow** after the hosted app and production Gmail settings are ready.
+The **Process attendance email queue** workflow calls the production endpoint every five minutes from 09:30 to 20:25 IST and every 30 minutes otherwise. GitHub may delay a scheduled run. Keep the repository private and monitor Actions minutes on the account. Start it manually once under **Actions → Process attendance email queue → Run workflow** after the hosted app and production Gmail settings are ready.
 
 ## Verify the hosted portal
 

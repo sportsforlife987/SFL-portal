@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { api } from '../src/routes/api.js';
 import { credentials, openStore } from '../src/models/store.js';
-import { checkActiveShifts, deliverAdminMail, enqueueAgentNotification, enqueueBreakLimitAlert, enqueueShiftLogin, enqueueWeeklyAttendance, mailConfig } from '../src/services/admin-mail.js';
+import { localMailConfig, checkActiveShifts, deliverAdminMail, enqueueAgentNotification, enqueueBreakLimitAlert, enqueueShiftLogin, enqueueWeeklyAttendance, mailConfig } from '../src/services/admin-mail.js';
 import { summarize } from '../src/services/attendance.js';
 import { enqueueDailyAttendance, enqueueShiftLogout } from '../src/services/admin-mail.js';
 import { officeSite } from '../src/services/location-labels.js';
@@ -359,14 +359,14 @@ test('remaining time and team snapshot use IST and queue only once', async () =>
   assert.match(messages()[1].text, /Productive: 600 min/);
 });
 
-test('production includes Roopesh once on admin mail and preserves existing copies', () => {
+test('production admin mail goes only to Roopesh and Aditya', () => {
   const address = 'roopesh.kumar@sportsforlife.in';
   const env = { VERCEL_ENV: 'production', ATTENDANCE_MAIL_FROM: config.from, RESEND_API_KEY: 'test' };
   assert.equal(mailConfig(env).to, address);
-  assert.equal(mailConfig({ ...env, ATTENDANCE_ADMIN_EMAIL: address.toUpperCase() }).cc, undefined);
+  assert.equal(mailConfig({ ...env, ATTENDANCE_ADMIN_EMAIL: address.toUpperCase() }).cc, 'adiityapathakworks@gmail.com');
   env.ATTENDANCE_ADMIN_EMAIL = config.to;
-  assert.equal(mailConfig({ ...env, ATTENDANCE_ADMIN_COPY: address }).cc, address);
-  assert.equal(mailConfig({ ...env, ATTENDANCE_ADMIN_COPY: 'copy@example.com' }).cc, 'copy@example.com, ' + address);
+  assert.equal(mailConfig({ ...env, ATTENDANCE_ADMIN_COPY: address }).cc, 'adiityapathakworks@gmail.com');
+  assert.equal(mailConfig({ ...env, ATTENDANCE_ADMIN_COPY: 'copy@example.com' }).cc, 'adiityapathakworks@gmail.com');
   assert.equal(mailConfig({ ...env, VERCEL_ENV: 'preview' }).cc, undefined);
 });
 
@@ -377,4 +377,32 @@ test('admin delivery requires a sender, a single recipient and an API key', () =
     ATTENDANCE_MAIL_FROM: config.from,
     RESEND_API_KEY: config.apiKey
   }), null);
+});
+
+test('local Gmail redirects even old queued messages and never copies production', async () => {
+  const env = {VERCEL_ENV:'production',ATTENDANCE_MAIL_PROVIDER:'gmail',ATTENDANCE_MAIL_FROM:config.from,
+    GMAIL_CLIENT_ID:'fixture',GMAIL_CLIENT_SECRET:'fixture',GMAIL_REFRESH_TOKEN:'fixture'};
+  const local = localMailConfig(env);
+  const production = mailConfig(env);
+  assert.equal(production.to,'roopesh.kumar@sportsforlife.in');
+  assert.equal(production.cc,'adiityapathakworks@gmail.com');
+  const store = openStore(':memory:');
+  const now = at(day,'10:00');
+  store.update(data => {
+    data.users.push({...agent,id:'test@sportsforlife.in'});
+    enqueueShiftLogin(data,production,agent,{day,start:now});
+    enqueueAgentNotification(data,local,'test@sportsforlife.in',now,'Test',['Test']);
+  });
+  const sent = [];
+  const mock = async (url,opts) => {
+    if (url.includes('oauth2')) return Response.json({access_token:'fixture',expires_in:3600});
+    sent.push(Buffer.from(JSON.parse(opts.body).raw,'base64url').toString());
+    return new Response(null,{status:200});
+  };
+  for(let i=0;i<2;i++) await deliverAdminMail(store,local,mock,now);
+  assert.equal(sent.length,2);
+  for (const mime of sent) {
+    assert.match(mime,/^To: adiityapathakworks@gmail\.com\r?$/m);
+    assert.doesNotMatch(mime,/^(Cc|Bcc):/im);
+  }
 });

@@ -22,6 +22,25 @@ function timeOutsideManualBreaks(record, intervals, cutoff) {
   }, 0);
 }
 
+export function unavailableIntervals(record, now) {
+  const cutoff = attendanceCutoff(record, now);
+  const entries = [...record.breaks, ...trackingGaps(record, now),
+    ...(record.smartIdle ? record.distanceReviews ?? [] : []),
+    ...(record.screenInactivity ?? []).map(i => ({
+      start: i.start, end: i.end ?? (i.locked ? cutoff : i.lastSeen)
+    }))];
+  const merged = [];
+  for (const item of entries.sort((a,b) => a.start - b.start)) {
+    const start = Math.max(record.start, item.start);
+    const end = Math.min(cutoff, item.end ?? cutoff);
+    if (!(end > start)) continue;
+    const last = merged.at(-1);
+    if (last && start <= last.end) last.end = Math.max(last.end, end);
+    else merged.push({start, end});
+  }
+  return merged;
+}
+
 export function screenInactivityMs(record, now) {
   const cutoff = attendanceCutoff(record, now);
   return timeOutsideManualBreaks(record, (record.screenInactivity ?? []).map(interval => ({
@@ -98,7 +117,9 @@ export function summarize(record, now, { includeProgress = false } = {}) {
   const untrackedMs = timeOutsideManualBreaks(record, gaps, cutoff);
   // Count only confirmed intervals through the last reading, never through the current clock.
   const distanceAwayMs = timeOutsideManualBreaks(record, record.distanceReviews ?? [], cutoff);
-  const productiveMs = start == null ? 0 : cutoff - start - breakMs - inactivityMs - untrackedMs;
+  const unavailable = unavailableIntervals(record, now).reduce((ms,i) => ms + i.end - i.start, 0);
+  const productiveMs = start == null ? 0 : Math.max(0, cutoff - start - unavailable);
+  const awayOnlyMs = Math.max(0, unavailable - breakMs - inactivityMs - untrackedMs);
   const lastIdle = record.screenInactivity?.at(-1);
   const flags = [];
   const flag = (code, condition) => {
@@ -131,7 +152,7 @@ export function summarize(record, now, { includeProgress = false } = {}) {
     const earliest = at(day, '19:00');
     const expected = Math.max(earliest, cutoff + remainingMs);
     progress.shiftProgress = {
-      productiveMs, breakMs, inactivityMs, untrackedMs, remainingMs,
+      productiveMs, breakMs, inactivityMs, untrackedMs, awayOnlyMs, remainingMs,
       interrupted: gaps.at(-1)?.end === cutoff && record.screenTracking?.lastSeen < cutoff,
       allowanceMs: dailyBreakLimitMs - breakMs,
       expected: start == null || end != null ? null : expected,
@@ -142,7 +163,7 @@ export function summarize(record, now, { includeProgress = false } = {}) {
     };
   }
   return { ...record, ...progress, status, flags, breakMinutes: minutes(breakMs), breakLimitExceeded,
-    distanceAwaySeconds: Math.floor(distanceAwayMs / 1000),
+    awayOnlySeconds: Math.floor(awayOnlyMs / 1000), distanceAwaySeconds: Math.floor(distanceAwayMs / 1000),
     breakWarningDue: breakMs >= 50 * minute,
     inactivitySeconds: Math.floor(inactivityMs / 1000),
     trackingGaps: gaps, untrackedSeconds: Math.floor(untrackedMs / 1000),
@@ -156,7 +177,10 @@ export function summarize(record, now, { includeProgress = false } = {}) {
 
 export function changeStatus(record, action, type, now) {
   const active = record.breaks.find(item => item.end == null);
-  if (action === 'login' && record.start == null && record.disposition !== 'leave') record.start = now;
+  if (action === 'login' && record.start == null && record.disposition !== 'leave') {
+    record.start = now;
+    record.smartIdle = true;
+  }
   else if (action === 'break-start' && record.start != null && record.end == null && !active &&
     Object.hasOwn(breakTypes, type) && !record.breaks.some(item => item.type === type)) {
     recordScreenInactivity(record, false, now);

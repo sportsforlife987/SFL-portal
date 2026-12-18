@@ -1,0 +1,8 @@
+backend/data/
+output/
+companion/
+.portal-release/
+.env.local
+**/*.p12
+**/*.jks
+**/*.keystore

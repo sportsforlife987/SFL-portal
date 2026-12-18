@@ -14,7 +14,7 @@ test('agent registration requires a unique company email and manager approval be
   const adminToken = 'a'.repeat(64);
   store.update(state => {
     state.users.push({ id: 'manager', role: 'manager' });
-    state.sessions[adminToken] = { id: 'manager', expires: Date.now() + 60_000 };
+    state.sessions[adminToken] = { mfa:true, id: 'manager', expires: Date.now() + 60_000 };
   });
   async function post(route, input, token) {
     let result;
@@ -198,7 +198,7 @@ test('weekly roster schedules working days and preserves approved leave', async 
   const leave = dayOf(at(off, '00:00') + 86_400_000);
   store.update(state => {
     state.users.push({ id: 'manager', role: 'manager' }, { id: 'agent', role: 'agent' });
-    state.sessions[token] = { id: 'manager', expires: Date.now() + 60_000 };
+    state.sessions[token] = { mfa:true, id: 'manager', expires: Date.now() + 60_000 };
     state.records['agent/' + leave] = { id: 'agent', day: leave, breaks: [], disposition: 'leave' };
   });
   const req = {
@@ -230,7 +230,7 @@ test('only a manager can decide an emergency logout and only approval excuses th
   store.update(state => {
     for (const { id, role, token } of accounts) {
       state.users.push({ id, role });
-      state.sessions[token] = { id, expires: now + 60_000 };
+      state.sessions[token] = { id, mfa:id==='manager', expires: now + 60_000 };
       if (role === 'agent') {
         state.records[id + '/' + today] = { id, day: today, start: now - 60_000, breaks: [] };
       }
@@ -291,7 +291,7 @@ test('a manager-approved correction preserves the recorded attendance', async t 
   store.update(state => {
     state.users.push({ id: 'agent', role: 'agent' }, { id: 'manager', role: 'manager' });
     state.sessions[agentToken] = { id: 'agent', expires: now + 60_000 };
-    state.sessions[managerToken] = { id: 'manager', expires: now + 60_000 };
+    state.sessions[managerToken] = { mfa:true, id: 'manager', expires: now + 60_000 };
     state.records['agent/' + today] = original;
   });
   const post = (token, route, input) => api({

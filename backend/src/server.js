@@ -1,13 +1,14 @@
+import { serveLocalPhone } from './local-phone.js';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { openStore, credentials } from './models/store.js';
 import { api } from './routes/api.js';
-import { checkActiveShifts, deliverAdminMail, enqueueDailyAttendance, enqueueWeeklyAttendance, mailConfig } from './services/admin-mail.js';
+import { checkActiveShifts, deliverAdminMail, enqueueDailyAttendance, enqueueWeeklyAttendance, localMailConfig } from './services/admin-mail.js';
 import { officeNetworkCheck } from './services/office-network.js';
 
 const store = openStore(process.env.ATTENDANCE_DB || fileURLToPath(new URL('../data/system1.sqlite', import.meta.url)));
-const adminMail = mailConfig(process.env);
+const adminMail = localMailConfig(process.env);
 let checkOfficeNetwork;
 try {
   checkOfficeNetwork = officeNetworkCheck(process.env);
@@ -27,7 +28,11 @@ if (!store.read().users.length) {
   });
 }
 
+let localPhone;
 const assets = {
+  '/get-shift.html': ['get-shift.html','text/html'],
+  '/SFL-Shift.apk': ['SFL-Shift.apk','application/vnd.android.package-archive'],
+  '/SFL-Shift-QR.png': ['SFL-Shift-QR.png','image/png'],
   '/SFL-Portal-QR.png': ['SFL-Portal-QR.png', 'image/png'],
   '/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json'],
   '/src/install.js': ['src/install.js', 'text/javascript'],
@@ -49,11 +54,16 @@ const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname.startsWith('/api/')) return await api(req, res, url, store, adminMail, checkOfficeNetwork);
+    if (req.method === 'GET' && ['/SFL-Shift-Local-QR.png','/SFL-Shift-Local.apk'].includes(url.pathname)) {
+      if (!localPhone?.phone.listening || !localPhone.installer.listening) return res.writeHead(503).end();
+      const bytes = await readFile(new URL('../data/android-private'+url.pathname, import.meta.url));
+      return res.writeHead(200,{'Content-Type':url.pathname.endsWith('.apk') ? 'application/vnd.android.package-archive' : 'image/png'}).end(bytes);
+    }
     const asset = req.method === 'GET' && Object.hasOwn(assets, url.pathname) && assets[url.pathname];
     if (!asset) return res.writeHead(404).end();
     const bytes = await readFile(new URL('../../frontend/' + asset[0], import.meta.url));
     res.setHeader('X-System-1', 'ready');
-    res.writeHead(200, { 'Content-Type': asset[1] === 'image/png' ? asset[1] : asset[1] + '; charset=utf-8' }).end(bytes);
+    res.writeHead(200, { 'Content-Type': asset[1].startsWith('image/') || asset[1].includes('package-archive') ? asset[1] : asset[1] + '; charset=utf-8' }).end(bytes);
   } catch (error) {
     if (!error.status) console.error(error);
     res.writeHead(error.status ?? 500, { 'Content-Type': 'application/json' })
@@ -62,6 +72,8 @@ const server = createServer(async (req, res) => {
 });
 
 server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1', () => {
+  try { localPhone = serveLocalPhone(store, adminMail); }
+  catch (err) { console.error('Local phone service unavailable', err.message); }
   console.log('SFL-portal is listening at http://' + server.address().address + ':' + server.address().port);
   if (adminMail) {
     console.log('Attendance email provider: ' + (adminMail.provider ?? 'resend'));
@@ -86,6 +98,6 @@ server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1',
       }
     }, 5_000).unref();
   } else {
-    console.log('Attendance email is off. Configure a Gmail or Resend sender in .env.local.');
+    console.log('Attendance email is off. Configure a sender in .env.local.');
   }
 });

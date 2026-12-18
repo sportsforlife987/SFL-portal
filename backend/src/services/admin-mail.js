@@ -10,10 +10,19 @@ const dateTime = new Intl.DateTimeFormat('en-IN', {
 const emailAddress = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
 const agentAddress = email => emailAddress.test(email ?? '') && email.endsWith('@sportsforlife.in');
 
+const testRecipient = 'adiityapathakworks@gmail.com';
+const productionRecipient = 'roopesh.kumar@sportsforlife.in';
+
+export function localMailConfig(env) {
+  const recipient = testRecipient;
+  const base = mailConfig({...env, VERCEL_ENV: undefined, ATTENDANCE_ADMIN_EMAIL: recipient, ATTENDANCE_ADMIN_COPY: ''});
+  return base && {...base, testOnly: recipient};
+}
+
 export function mailConfig(env) {
-  const productionAdmin = env.VERCEL_ENV === 'production' ? 'roopesh.kumar@sportsforlife.in' : undefined;
-  const to = env.ATTENDANCE_ADMIN_EMAIL?.trim() || productionAdmin;
-  const copy = env.ATTENDANCE_ADMIN_COPY?.trim();
+  const productionAdmin = env.VERCEL_ENV === 'production' ? productionRecipient : undefined;
+  const to = productionAdmin ?? env.ATTENDANCE_ADMIN_EMAIL?.trim();
+  const copy = productionAdmin ? testRecipient : env.ATTENDANCE_ADMIN_COPY?.trim();
   const copies = [copy, productionAdmin].filter(address => emailAddress.test(address ?? '') &&
     address.toLowerCase() !== to?.toLowerCase());
   const cc = [...new Set(copies.map(address => address.toLowerCase()))].join(', ') || undefined;
@@ -34,7 +43,7 @@ export function mailConfig(env) {
 function enqueue(data, config, user, time, subject, details, recipient) {
   const id = randomUUID();
   (data.adminMail ??= {})[id] = {
-    id, provider: config.provider ?? 'resend', from: config.from, to: recipient ?? config.to,
+    id, provider: config.provider ?? 'resend', from: config.from, to: config.testOnly ?? recipient ?? config.to,
     adminNotice: recipient == null, nextAttempt: time, attempts: 0,
     subject: 'SFL-portal · ' + subject,
     text: [
@@ -198,6 +207,7 @@ export function enqueueShiftLogout(data, config, user, record) {
     'Total break time (' + record.breaks.length + '): ' + duration(totalBreakMs(record, record.end)),
     ...record.breaks.map(item => '  ' + breakNames[item.type] + ': ' + duration(item.end - item.start)),
     'Screen inactivity: ' + (tracked ? duration(row.inactivitySeconds * 1000) : 'Not tracked'),
+    'Additional time away after overlaps: ' + duration(row.awayOnlySeconds * 1000),
     'Tracking gaps: ' + (record.screenTracking ? duration(row.untrackedSeconds * 1000) : 'Not tracked'),
     ...(record.lateReason ? ['Late login reason: ' + record.lateReason] : []),
     ...(row.flags.includes('Early logout') ? ['Status: Early logout'] : []),
@@ -249,6 +259,15 @@ function reminderDue(record, now) {
 }
 
 export function enqueueTimeAlerts(data, config, user, record, now) {
+  for (const [key, subject, detail] of workNotices(record, now)) {
+    record[key] = now;
+    enqueueAgentNotification(data, config, user.id, now, subject, [detail]);
+  }
+  for (const item of unexplained(record)) {
+    item.alertedAt = now;
+    enqueue(data, config, user, now, 'Extended unexplained time away',
+      ['At least 15 minutes of confirmed separation since ' + dateTime.format(item.start) + ' IST. Review the event with the employee.']);
+  }
   if (breakWarningDue(record, now)) {
     record.breakWarningAt = now;
     enqueueAgentNotification(data, config, user.id, now, 'Break time reached 50 minutes', [
@@ -284,16 +303,24 @@ export function enqueueTimeAlerts(data, config, user, record, now) {
 export async function checkActiveShifts(store, config, now = Date.now()) {
   const today = dayOf(now);
   const yesterday = dayOf(now - 86_400_000);
-  const needsAlert = record => record.end == null && record.start != null &&
+  const needsAlert = record => record.end == null &&
+    (record.day === today && scheduledNotice(record, now) || record.start != null &&
     ((record.day === yesterday && !record.missedLogoutAlertAt && !record.approvals?.includes('Missed logout')) ||
     (record.day === today && (productiveReminderDue(record, now) || breakWarningDue(record, now) || reminderDue(record, now) ||
-      exceededBreakLimit(record, now) || pendingIdleAlerts(record, now).length > 0)));
+      exceededBreakLimit(record, now) || pendingIdleAlerts(record, now).length > 0 ||
+      workNotices(record,now).length || unexplained(record).length))));
   if (!Object.values((await store.read()).records).some(needsAlert)) return;
   await store.update(data => {
     for (const record of Object.values(data.records).filter(needsAlert)) {
       const agent = data.users.find(user => user.id === record.id && user.role === 'agent');
-      if (!agent) continue;
-      if (record.day === yesterday) {
+      if (!agent || agent.removedAt || (agent.registeredAt != null && agent.approvedAt == null)) continue;
+      const notice = scheduledNotice(record, now);
+      if (notice) {
+        record[notice] = now;
+        if (notice === 'startReminder') enqueueAgentNotification(data,config,agent.id,now,
+          'Shift starts at 10 AM IST', ['Your rostered shift starts at 10 AM IST today.']);
+        else enqueue(data,config,agent,now,'Missing shift login', ['No shift login by 10:10 AM IST on ' + today + '.']);
+      } else if (record.day === yesterday) {
         record.missedLogoutAlertAt = now;
         const details = ['No shift logout was recorded for ' + record.day + '. Please review the attendance record.'];
         enqueue(data, config, agent, now, 'Missed shift logout', details);
@@ -305,7 +332,7 @@ export async function checkActiveShifts(store, config, now = Date.now()) {
 
 export async function deliverAdminMail(store, config, send = fetch, now = Date.now()) {
   const eligible = item => (item.provider ?? 'resend') === (config.provider ?? 'resend') &&
-    (item.to === config.to || (config.provider === 'gmail' && agentAddress(item.to))) &&
+    (config.testOnly || item.to === config.to || (config.provider === 'gmail' && agentAddress(item.to))) &&
     item.from === config.from && item.nextAttempt <= now;
   if (!Object.values((await store.read()).adminMail ?? {}).some(eligible)) return;
 
@@ -324,10 +351,12 @@ export async function deliverAdminMail(store, config, send = fetch, now = Date.n
   });
   if (!message) return;
 
-  const { id, from, to, subject, text } = message;
-  const cc = message.adminNotice && to === config.to ? config.cc : undefined;
+  const { id, from, text } = message;
+  const to = config.testOnly ?? (message.adminNotice ? config.to : message.to);
+  const subject = config.testOnly ? '[LOCAL TEST] ' + message.subject : message.subject;
+  const cc = !config.testOnly && message.adminNotice && to === config.to ? config.cc : undefined;
   try {
-    const response = config.provider === 'gmail' ? await sendGmail(config, { ...message, cc }, send) :
+    const response = config.provider === 'gmail' ? await sendGmail(config, { ...message, to, subject, cc }, send) :
       await send('https://api.resend.com/emails', {
       method: 'POST',
       redirect: 'error',
@@ -350,4 +379,48 @@ export async function deliverAdminMail(store, config, send = fetch, now = Date.n
   }
   await store.update(data => { delete data.adminMail[id]; });
   return true;
+}
+
+export function registrationAttempt(data, config, user, now) {
+  if (user?.role !== 'agent') return;
+  if (!(user.pairingWindow?.until > now)) user.pairingWindow = {count:0, until:now+900000};
+  if (++user.pairingWindow.count === 3 && config) enqueue(data, config, user, now,
+    'Repeated device registration attempts', ['Three pairing requests or failed code attempts within 15 minutes. Verify with the employee.']);
+}
+
+export function signalAlerts(data, config, user, pair, now) {
+  if (!config || pair.test) return;
+  const disconnected = pair.bluetooth === 'Disconnected' && pair.radioReady;
+  if (disconnected && !pair.disconnectAlert) {
+    enqueueAgentNotification(data, config, user.id, now, 'Bluetooth interrupted', ['Check the connection to your registered phone.']);
+    pair.disconnectAlert = true;
+  }
+  if (pair.bluetooth === 'Nearby') delete pair.disconnectAlert;
+  const start = pair.separation?.start;
+  if (start != null && start !== pair.alertStart) {
+    pair.alertStart = start;
+    enqueueAgentNotification(data, config, user.id, now, 'Distance-away timer started',
+      ['Separation detected at ' + dateTime.format(start) + ' IST. Five continuous minutes trigger review.']);
+  }
+}
+
+function scheduledNotice(r, now) {
+  if (r.start != null || r.disposition !== 'working') return;
+  if (!r.startReminder && now >= at(r.day,'09:50') && now < at(r.day,'10:00')) return 'startReminder';
+  if (!r.missingLogin && now >= at(r.day,'10:10') && now < at(r.day,'19:00')) return 'missingLogin';
+}
+
+function workNotices(r, now) {
+  if (!r.smartIdle || r.start == null) return [];
+  const due = [];
+  const lunch = r.breaks.find(b => b.type === 'lunch' && b.end == null);
+  if (lunch && !r.lunchReminder && now >= lunch.start+35*60000 && now < lunch.start+40*60000)
+    due.push(['lunchReminder','Lunch ends soon','Please resume by ' + dateTime.format(lunch.start+40*60000) + ' IST.']);
+  if (!r.eightHours && now-r.start >= 480*60000 && summarize(r,now).productiveMinutes >= 480)
+    due.push(['eightHours','Eight productive hours completed','The 7 PM logout rule still applies.']);
+  return due;
+}
+
+function unexplained(r) {
+  return r.distanceReviews?.filter(i => !i.explanation && !i.alertedAt && i.end-i.start >= 15*60000) ?? [];
 }

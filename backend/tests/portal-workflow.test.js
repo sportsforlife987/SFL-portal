@@ -1,3 +1,4 @@
+import {totp} from '../src/services/security.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -44,23 +45,29 @@ test('portal workflow from registration through shift, tracking, approval, corre
   await call('register', { id: managerEmail, name: 'Fixture agent', city: 'Mumbai', password }, undefined, 409);
   await call('register', { id: agent, name: 'Fixture agent', city: 'Mumbai', password });
   await signIn(agent, 403);
-  const { data: managerAccount, cookie: manager } = await signIn(managerEmail.toUpperCase());
+  const setup = await signIn(managerEmail.toUpperCase());
+  assert.equal(setup.cookie,undefined);
+  const factor=totp(setup.data.setup,Math.floor(now/30000));
+  const {data:managerAccount,cookie:manager}=await call('sign-in',{id:managerEmail,password,nonce:setup.data.nonce,factor});
+  assert.equal(managerAccount.recoveryCodes.length,8);
+  await call('sign-in',{id:managerEmail,password,factor},undefined,401);
+  assert.equal((await signIn(managerEmail)).data.setup,undefined);
   assert.equal(managerAccount.role, 'manager');
   assert.equal((await call('dashboard', undefined, manager)).data.pendingAgents[0].id, agent);
   await call('approve-agent', { id: agent }, manager);
   let { cookie } = await signIn(agent);
-  const { cookie: management } = await signIn('management');
+  let { cookie: management } = await signIn('management');
   const beforeTest = store.read().records;
   const pilot = { day, test: true, location: { ...agentLocation, accuracy: 3 } };
   const initial = now;
   store.update(data => { data.registrationVerifier = credentials('fixture-setup'); });
-  const register = { action: 'register', consent: 'yes', pin: 'fixture-setup' };
-  const pair = (id, pin = register.pin) => ({ action: 'pair', automatic: true, id, pin });
+  const register = { action: 'register', consent: 'yes' };
+  const pair = (id, pin = 'old-code') => ({ action: 'pair', automatic: true, id, pin });
   const managerPair = await call('register-device', register, manager);
   const laptop = action => call('device-distance', { ...pilot, action, at: now }, manager + '; ' + managerPair.cookie);
   await call('phone-distance', pair(agent), undefined, 401);
   await call('phone-distance', pair(managerEmail, 'wrong-code'), undefined, 401);
-  const paired = await call('phone-distance', pair(managerEmail));
+  const paired = await call('phone-distance', pair(managerEmail,managerPair.data.code));
   await laptop('start');
   for (let seconds = 0; seconds <= 300; seconds += 20) {
     now = initial + seconds * 1000;
@@ -83,43 +90,47 @@ test('portal workflow from registration through shift, tracking, approval, corre
   const startPair = { action: 'start', day, location: agentLocation, at: now };
   await call('device-distance', startPair, manager, 404);
   await call('device-distance', startPair, cookie, 403);
-  await call('register-device', { ...register, pin: 'invalid' }, cookie, 403);
+  await call('register-device', { ...register, consent: 'no' }, cookie, 400);
   const binding = await call('register-device', register, cookie);
   const browserSession = cookie + '; ' + binding.cookie;
   const checkPair = 'pair-status?request=' + binding.data.requestId;
   assert.equal((await call(checkPair, undefined, browserSession)).data.waiting, true);
   await call('phone-distance', pair(agent, 'Fixture-setup'), undefined, 401);
-  const { data: { secret } } = await call('phone-distance', pair(agent.toUpperCase()));
+  const { data: { secret } } = await call('phone-distance', pair(agent.toUpperCase(),binding.data.code));
   assert.equal((await call(checkPair, undefined, browserSession)).data.paired, true);
   assert.equal((await call(checkPair, undefined, cookie)).data.paired, false);
   await call('phone-distance', pair(agent), undefined, 401);
   await call('device-distance', startPair, cookie, 403);
   cookie += '; ' + binding.cookie;
   await call('device-distance', startPair, cookie);
-  const rotation = { action: 'rotate', pin: register.pin, next: 'next-fixture', confirm: 'next-fixture' };
   const unused = await call('register-device', register, management);
-  await call('register-device', rotation, cookie, 403);
-  await call('register-device', rotation, manager);
-  await call('phone-distance', pair(unused.data.id, rotation.next), undefined, 401);
-  for (let attempt = 0; attempt < 5; attempt++) {
-    await call('register-device', { ...register, pin: 'invalid' }, management, 403);
-  }
-  await call('register-device', { ...register, pin: rotation.next }, management, 429);
-  await call('register-device', register, cookie, 403);
+  await call('revoke-device',{id:'management'},cookie,403);
+  await call('revoke-device',{id:'management'},manager);
+  management = (await signIn('management')).cookie;
+  await call('phone-distance', pair('management',unused.data.code), undefined, 401);
+  await call('register-device', register, cookie, 409);
   assert.equal((await call('phone-distance', { action: 'status', secret })).data.active, true);
-  const reading = { secret, at: now, location: agentLocation };
+  const reading = { secret, at: now, location: agentLocation, battery: 63 };
   await call('phone-distance', reading);
+  assert.equal((await call('dashboard', undefined, manager)).data.liveAgents[0].health.battery, 63);
+  assert.equal((await call('dashboard', undefined, cookie)).data.health.connection, 'Connected');
   await call('phone-distance', reading, undefined, 400);
   await call('device-distance', { action: 'stop' }, cookie);
   assert.equal((await call('phone-distance', reading)).data.active, false);
-  const replacementDevice = await call('register-device', { ...register, pin: rotation.next }, cookie);
+  await call('revoke-device',{id:agent},manager);
+  await call('dashboard',undefined,cookie,401);
+  cookie=(await signIn(agent)).cookie+'; '+binding.cookie;
+  const replacementDevice = await call('register-device', register, cookie);
   await call('phone-distance', pair(agent), undefined, 401);
-  const newPhone = await call('phone-distance', pair(replacementDevice.data.id, rotation.next));
+  const newPhone = await call('phone-distance', pair(replacementDevice.data.id, replacementDevice.data.code));
   const phoneStatus = async () => (await call('phone-distance', { action: 'status', secret: newPhone.data.secret })).data.active;
   await call('phone-distance', reading, undefined, 401);
   const live = (await call('dashboard?from=2026-11-01&to=2026-11-30', undefined, manager)).data;
+  assert.ok(live.security.events.some(event=>event.action==='revoke-device' && event.target===agent));
+  assert.equal((await call('dashboard',undefined,cookie)).data.security,undefined);
   assert.deepEqual(live.liveAgents, [
-    { id: agent, name: 'Fixture agent', city: 'Mumbai', status: 'Working', workMode: 'home', start: now, timing: [], productiveMinutes: 0, distanceAwaySeconds: 0 }
+    { id: agent, name: 'Fixture agent', city: 'Mumbai', status: 'Working', workMode: 'home', start: now, timing: ['Repeated pairing attempts'], productiveMinutes: 0, distanceAwaySeconds: 0,
+      health: {connection:'Connecting', gps:'No fresh fix', battery:null} }
   ]);
   assert.deepEqual((await call('dashboard', undefined, cookie)).data.liveAgents, []);
   await call('late-reason', { day, reason: 'On time' }, cookie, 409);
@@ -152,6 +163,14 @@ test('portal workflow from registration through shift, tracking, approval, corre
   assert.equal((await call('dashboard', undefined, manager)).data.liveAgents[0].activityReviews[0].explanation, explanation.reason);
   assert.equal((await call('dashboard', undefined, management)).data.rows[0].activityReviews, undefined);
 
+  const away = { day, kind:'distance', flaggedAt:started, reason:'Team meeting' };
+  store.update(data => { data.records[agent+'/'+day].distanceReviews = [{start:started,end:started+300000}]; });
+  await call('explain-activity',away,manager,404);
+  await call('explain-activity',away,cookie);
+  await call('explain-activity',away,cookie,409);
+  assert.equal((await call('dashboard',undefined,manager)).data.liveAgents[0].distanceReviews[0].explanation,away.reason);
+  assert.equal((await call('dashboard',undefined,management)).data.rows[0].distanceReviews[0].explanation,undefined);
+  store.update(data => { delete data.records[agent+'/'+day].distanceReviews; });
   now = at(day, '11:00');
   await call('device-distance', { ...startPair, at: now }, cookie);
   assert.equal(await phoneStatus(), true);
