@@ -889,7 +889,7 @@ function accountSettings(user) {
     <label>Theme on this device<select id="theme-choice">
       <option value="system">Use device setting</option><option value="light">Light</option><option value="dark">Dark</option>
     </select></label>
-    ${user.role === 'manager' ? '<p>Two-factor authentication is active. Manage paired devices in the Security tab.</p>' : ''}</div>`;
+    ${user.role === 'manager' ? '<p>Manage paired devices in the Security tab.</p>' : ''}</div>`;
 }
 
 function closeAccount() {
@@ -1180,29 +1180,6 @@ document.addEventListener('submit', async event => {
       }
       const result = await request(form.dataset.api, data);
       if (form.dataset.api === 'revoke-device') message('Pairing revoked. The user can now sign in and pair again.');
-      if (form.dataset.api === 'sign-in' && result.challenge) {
-        const box=document.createElement('div');
-        box.className='stack';
-        box.innerHTML = result.setup ?
-          '<strong>Set up manager two-factor authentication</strong><p>In your authenticator app, add a time-based account named SFL Manager. Enter this private setup key within 10 minutes.</p><code class="factor-key"></code>' : '';
-        if (result.setup) {
-          box.querySelector('code').textContent=result.setup;
-          const nonce=document.createElement('input');
-          nonce.type='hidden'; nonce.name='nonce'; nonce.value=result.nonce;
-          box.append(nonce);
-        }
-        box.insertAdjacentHTML('beforeend','<label>Authenticator code'+(result.setup?'':' or recovery code')+'<input name="factor" autocomplete="one-time-code" maxlength="20" required></label><button type="button" class="secondary" data-auth-view="sign-in">Restart sign-in</button>');
-        form.querySelector('[name=id]').readOnly=true;
-        form.querySelector('.row').before(box);
-        form.querySelector('[name=factor]').focus();
-        return;
-      }
-      if (form.dataset.api === 'sign-in' && result.recoveryCodes) {
-        app.innerHTML='<section class="panel sign-in stack"><h1>Save your recovery codes</h1><p>Keep these private in a password manager. Each code works once with your password. They will only appear here once.</p><pre></pre><button type="button">I saved my codes</button></section>';
-        app.querySelector('pre').textContent=result.recoveryCodes.join('\n');
-        app.querySelector('button').addEventListener('click',()=>load(),{once:true});
-        return;
-      }
       if (form.dataset.api === 'register-device') {
         if (!form.isConnected || !panel.open) return;
         if (result.requestId) {
@@ -1266,10 +1243,6 @@ document.addEventListener('submit', async event => {
     await load();
   } catch (error) {
     if (form.dataset.api === 'register-device') form.reset();
-    if (form.dataset.api === 'sign-in' && form.elements.factor) {
-      form.elements.factor.value='';
-      form.elements.factor.focus();
-    }
     if (panel.open && panel.contains(form)) panelError.textContent = error.message;
     else message(error.message);
   }

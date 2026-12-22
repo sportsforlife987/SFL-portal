@@ -1,4 +1,3 @@
-import {totp} from '../src/services/security.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -45,13 +44,18 @@ test('portal workflow from registration through shift, tracking, approval, corre
   await call('register', { id: managerEmail, name: 'Fixture agent', city: 'Mumbai', password }, undefined, 409);
   await call('register', { id: agent, name: 'Fixture agent', city: 'Mumbai', password });
   await signIn(agent, 403);
-  const setup = await signIn(managerEmail.toUpperCase());
-  assert.equal(setup.cookie,undefined);
-  const factor=totp(setup.data.setup,Math.floor(now/30000));
-  const {data:managerAccount,cookie:manager}=await call('sign-in',{id:managerEmail,password,nonce:setup.data.nonce,factor});
-  assert.equal(managerAccount.recoveryCodes.length,8);
-  await call('sign-in',{id:managerEmail,password,factor},undefined,401);
-  assert.equal((await signIn(managerEmail)).data.setup,undefined);
+  await call('sign-in', { id: managerEmail, password: 'wrong-password' }, undefined, 401);
+  const { data: managerAccount, cookie: manager } = await signIn(managerEmail.toUpperCase());
+  assert.ok(manager);
+  assert.equal(managerAccount.challenge, undefined);
+  assert.equal(managerAccount.recoveryCodes, undefined);
+  // Existing authenticator enrollment must not require a code after the update.
+  store.update(data => Object.assign(data.users.find(user => user.id === 'manager'), {
+    factorSecret: 'legacy-enrollment', factorBlock: now + 900000
+  }));
+  const returningManager = await signIn(managerEmail);
+  assert.ok(returningManager.cookie);
+  assert.equal(returningManager.data.challenge, undefined);
   assert.equal(managerAccount.role, 'manager');
   assert.equal((await call('dashboard', undefined, manager)).data.pendingAgents[0].id, agent);
   await call('approve-agent', { id: agent }, manager);

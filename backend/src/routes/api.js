@@ -1,4 +1,4 @@
-import { managerFactor, audit } from '../services/security.js';
+import { audit } from '../services/security.js';
 import { teamTrends } from '../services/team-trends.js';
 import { randomBytes } from 'node:crypto';
 import { distanceStatus, updateProximity } from '../services/device-distance.js';
@@ -159,11 +159,9 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       matches(input.password, account), 'Check your work email or username and password.', 401);
     requireInput(!pendingApproval(account), 'Your account is awaiting admin approval.', 403);
     const next = randomBytes(32).toString('hex');
-    const result = await store.update(data => {
+    await store.update(data => {
       const current = data.users.find(u=>u.id===account.id && !u.removedAt && u.hash===account.hash);
       requireInput(current && current.role===account.role, 'Account unavailable.',401);
-      const factor = current.role==='manager' ? managerFactor(data,current,input,now) : {};
-      if (factor.challenge || factor.error) return factor;
       if (current.role==='manager') audit(data,current.id,'Manager sign-in',current.id,now);
       for (const [id, entry] of Object.entries(data.sessions)) {
         if (entry.expires <= now || id === token) delete data.sessions[id];
@@ -174,13 +172,11 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
       const others = Object.values(data.sessions).filter(entry => entry.id === account.id);
       if (adminMail && account.role === 'agent' && device && others.some(entry => entry.device !== device) &&
           !others.some(entry => entry.device === device)) notifyAdditionalDevice(data, adminMail, account, now);
-      data.sessions[next] = { id: account.id, expires: now + 24 * hour, device, mfa:current.role==='manager' };
-      return factor;
+      data.sessions[next] = { id: account.id, expires: now + 24 * hour, device };
     });
-    if (result.error || result.challenge) return json(res,result,result.status ?? 200);
     res.setHeader('Set-Cookie', 'system1=' + next + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400' +
       (secureCookies ? '; Secure' : ''));
-    return json(res, {...safeUser(account), recoveryCodes:result.codes});
+    return json(res, safeUser(account));
   }
   if (post && route === '/api/phone-distance') {
     const input = await body(req);
@@ -203,7 +199,7 @@ export async function api(req, res, url, store, adminMail, checkOfficeNetwork,
     return json(res, await store.update(update));
   }
   const browser = browserKey(req);
-  requireInput(user && (user.role !== 'manager' || session.mfa === true), 'Sign in to continue.', 401);
+  requireInput(user, 'Sign in to continue.', 401);
   if (req.method === 'GET' && route === '/api/pair-status') {
     const requestId = url.searchParams.get('request');
     requireInput(/^[a-f0-9]{32}$/.test(requestId ?? ''), 'Invalid request.');
